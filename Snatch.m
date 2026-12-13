@@ -90,7 +90,7 @@ static void UpdateHUD(void);
     if (!gHUD) return;
     CGPoint t = [g translationInView:gHUD];
     gHUD.center = CGPointMake(gHUD.center.x + t.x, gHUD.center.y + t.y);
-    [g setTranslation:CGPointZero inView:gHUD];
+    [g setTranslation:CGPointMake(0, 0) inView:gHUD];
 }
 @end
 
