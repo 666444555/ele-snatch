@@ -1,8 +1,10 @@
-// EleSnatch — 蜂鸟众包 TrollStore/TrollFools 注入版
-// 纯 ObjC，无 substrate 依赖，constructor 启动，Theos library.mk 编译。
+// EleSnatch v1.1 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// 纯 ObjC，无 substrate 依赖，constructor 启动。
+// v1.1: 悬浮控制面板（开关/扫描计数/最近动作）、label-in-button 识别、多窗口遍历。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <math.h>
 #import <stdlib.h>
 #import <stdarg.h>
@@ -13,9 +15,9 @@ static const double kMinPrice = 4.0;
 static const int kMaxPickupM = 1500;
 static const int kMaxDropM = 6000;
 static NSString *const kPrefDir = @"";
-static const BOOL kAutoGrab = YES;
+static const BOOL kAutoGrabDefault = YES;
 static const int kMaxGrabPerMin = 6;
-static NSString *const kGrabText = @"抢单";
+static const NSUInteger kHUDTag = 0xE1E57;
 
 @interface OrderInfo : NSObject
 @property (nonatomic, copy) NSString *raw;
@@ -64,23 +66,153 @@ static NSString *TextOf(UIView *v) {
     return @"";
 }
 
-static UIWindow *KeyWindow(void) {
-    NSArray<UIWindow *> *wins = UIApplication.sharedApplication.windows;
-    for (UIWindow *w in wins) {
-        if (w.isKeyWindow) return w;
-    }
-    return wins.firstObject;
+// ---------- 悬浮控制面板 ----------
+
+static UIWindow *gHUD;
+static UILabel *gStatusLabel;
+static UIButton *gToggleBtn;
+static NSUInteger gScans, gBtnCount, gGrabCount;
+static NSString *gLastLine = @"等待页面…";
+
+static BOOL AutoGrabOn(void);
+static void SetAutoGrab(BOOL on);
+static void UpdateHUD(void);
+
+@interface SnatchHUD : NSObject
+@end
+
+@implementation SnatchHUD
+- (void)toggle:(id)sender {
+    SetAutoGrab(!AutoGrabOn());
+    UpdateHUD();
+}
+- (void)pan:(UIPanGestureRecognizer *)g {
+    if (!gHUD) return;
+    CGPoint t = [g translationInView:gHUD];
+    gHUD.center = CGPointMake(gHUD.center.x + t.x, gHUD.center.y + t.y);
+    [g setTranslation:CGPointZero inView:gHUD];
+}
+@end
+
+static SnatchHUD *gHUDTarget;
+
+static BOOL AutoGrabOn(void) {
+    NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"snatch.auto"];
+    return v ? v.boolValue : kAutoGrabDefault;
 }
 
-static NSArray<UIControl *> *CollectButtons(UIView *root) {
+static void SetAutoGrab(BOOL on) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:on forKey:@"snatch.auto"];
+    [d synchronize];
+}
+
+static void UpdateHUD(void) {
+    if (!gStatusLabel) return;
+    BOOL on = AutoGrabOn();
+    gStatusLabel.text = [NSString stringWithFormat:@"扫描 %lu 次 | 抢单钮 %lu | 已点 %lu\n%@",
+                         (unsigned long)gScans, (unsigned long)gBtnCount,
+                         (unsigned long)gGrabCount, gLastLine];
+    [gToggleBtn setTitle:(on ? @"自动抢：开（点我暂停）" : @"自动抢：关（点我开启）")
+                forState:UIControlStateNormal];
+    gToggleBtn.backgroundColor = on ? [UIColor colorWithRed:0.78 green:0.16 blue:0.16 alpha:0.9]
+                                    : [UIColor colorWithWhite:1.0 alpha:0.16];
+}
+
+static void EnsureHUD(void) {
+    if (gHUD) return;
+    UIWindowScene *scene = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)s; break; }
+    }
+    if (!scene) return;
+
+    UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
+    w.tag = kHUDTag;
+    w.frame = CGRectMake(10, 64, 238, 96);
+    w.windowLevel = UIWindowLevelAlert + 1;
+    w.backgroundColor = [UIColor clearColor];
+
+    UIViewController *vc = [UIViewController new];
+    vc.view.backgroundColor = [UIColor clearColor];
+    w.rootViewController = vc;
+
+    UIView *box = [[UIView alloc] initWithFrame:w.bounds];
+    box.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    box.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.58];
+    box.layer.cornerRadius = 10;
+    box.layer.masksToBounds = YES;
+    [vc.view addSubview:box];
+
+    gStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 5, 218, 54)];
+    gStatusLabel.numberOfLines = 3;
+    gStatusLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    gStatusLabel.textColor = [UIColor whiteColor];
+    [box addSubview:gStatusLabel];
+
+    gToggleBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gToggleBtn.frame = CGRectMake(10, 60, 218, 29);
+    gToggleBtn.layer.cornerRadius = 7;
+    gToggleBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+    [gToggleBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    if (!gHUDTarget) gHUDTarget = [SnatchHUD new];
+    [gToggleBtn addTarget:gHUDTarget action:@selector(toggle:)
+         forControlEvents:UIControlEventTouchUpInside];
+    [box addSubview:gToggleBtn];
+
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:gHUDTarget action:@selector(pan:)];
+    [box addGestureRecognizer:pan];
+
+    gHUD = w;
+    w.hidden = NO;
+    UpdateHUD();
+}
+
+// ---------- 页面遍历与抢单 ----------
+
+static NSArray<UIWindow *> *AppWindows(void) {
+    NSMutableArray<UIWindow *> *out = [NSMutableArray array];
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.tag == kHUDTag) continue;
+        if (w.hidden) continue;
+        if (w.alpha < 0.01) continue;
+        [out addObject:w];
+    }
+    return out;
+}
+
+static BOOL IsGrabText(NSString *t) {
+    if (!t.length || t.length > 8) return NO;
+    if ([t containsString:@"抢单"]) return YES;
+    if ([t isEqualToString:@"抢"]) return YES;
+    return NO;
+}
+
+static NSArray<UIControl *> *CollectButtons(NSArray<UIWindow *> *roots) {
     NSMutableArray<UIControl *> *out = [NSMutableArray array];
-    Walk(root, ^(UIView *v) {
-        if (![v isKindOfClass:[UIControl class]]) return;
-        NSString *t = TextOf(v);
-        if (t.length && t.length <= 8 && [t containsString:kGrabText]) {
-            [out addObject:(UIControl *)v];
-        }
-    });
+    NSMutableSet<NSValue *> *seen = [NSMutableSet set];
+    for (UIWindow *root in roots) {
+        Walk(root, ^(UIView *v) {
+            UIControl *hit = nil;
+            if ([v isKindOfClass:[UIControl class]] && IsGrabText(TextOf(v))) {
+                hit = (UIControl *)v;
+            } else if ([v isKindOfClass:[UILabel class]] &&
+                       IsGrabText(((UILabel *)v).text ?: @"")) {
+                UIView *p = v.superview;
+                for (int i = 0; i < 4 && p; i++, p = p.superview) {
+                    if ([p isKindOfClass:[UIControl class]]) { hit = (UIControl *)p; break; }
+                }
+            }
+            if (hit) {
+                NSValue *k = [NSValue valueWithNonretainedObject:hit];
+                if (![seen containsObject:k]) {
+                    [seen addObject:k];
+                    [out addObject:hit];
+                }
+            }
+        });
+    }
     return out;
 }
 
@@ -189,53 +321,65 @@ static BOOL CanGrab(NSTimeInterval now) {
     return YES;
 }
 
-static void Refresh(UIWindow *win) {
+static void Refresh(NSArray<UIWindow *> *roots) {
     __block UIRefreshControl *rc = nil;
-    __block UITableView *tv = nil;
-    Walk(win, ^(UIView *v) {
-        if (!rc && [v isKindOfClass:[UIRefreshControl class]]) rc = (UIRefreshControl *)v;
-        if (!tv && [v isKindOfClass:[UITableView class]]) tv = (UITableView *)v;
-    });
+    __block UIScrollView *sv = nil;
+    for (UIWindow *root in roots) {
+        Walk(root, ^(UIView *v) {
+            if (!rc && [v isKindOfClass:[UIRefreshControl class]]) rc = (UIRefreshControl *)v;
+            if (!sv && [v isKindOfClass:[UITableView class]]) sv = (UIScrollView *)v;
+            if (!sv && [v isKindOfClass:[UICollectionView class]]) sv = (UIScrollView *)v;
+            if (!sv && [v isKindOfClass:[UIScrollView class]]) sv = (UIScrollView *)v;
+        });
+    }
     if (rc) {
         [rc beginRefreshing];
         [rc sendActionsForControlEvents:UIControlEventValueChanged];
         return;
     }
-    if (tv) {
-        [tv setContentOffset:CGPointMake(0, -80) animated:YES];
+    if (sv) {
+        [sv setContentOffset:CGPointMake(0, -80) animated:YES];
     }
 }
 
-static void ConfirmDialog(void) {
-    UIWindow *win = KeyWindow();
-    if (!win) return;
-    __block UIAlertController *alert = nil;
-    Walk(win, ^(UIView *v) {
-        if ([v isKindOfClass:[UIAlertController class]]) alert = (UIAlertController *)v;
-    });
-    if (!alert) return;
+static BOOL ConfirmDialog(NSArray<UIWindow *> *roots) {
     NSArray<NSString *> *names = @[@"确认", @"确定", @"确认抢单", @"确定抢单", @"立即抢单"];
     __block UIControl *target = nil;
-    Walk(alert.view, ^(UIView *v) {
-        if (![v isKindOfClass:[UIControl class]]) return;
-        NSString *t = TextOf(v);
-        if (t.length && [names containsObject:t]) target = (UIControl *)v;
-    });
+    for (UIWindow *root in roots) {
+        Walk(root, ^(UIView *v) {
+            if (target) return;
+            if ([v isKindOfClass:[UIControl class]]) {
+                NSString *t = TextOf(v);
+                if (t.length && [names containsObject:t]) { target = (UIControl *)v; return; }
+            }
+            if ([v isKindOfClass:[UILabel class]]) {
+                NSString *t = ((UILabel *)v).text ?: @"";
+                if ([names containsObject:t]) {
+                    UIView *p = v.superview;
+                    for (int i = 0; i < 4 && p; i++, p = p.superview) {
+                        if ([p isKindOfClass:[UIControl class]]) { target = (UIControl *)p; break; }
+                    }
+                }
+            }
+        });
+        if (target) break;
+    }
     if (target) {
         [target sendActionsForControlEvents:UIControlEventTouchUpInside];
         SnatchLog(@"已点确认");
+        return YES;
     }
+    return NO;
 }
 
 static void Tick(void) {
-    UIWindow *win = KeyWindow();
-    if (!win) return;
+    EnsureHUD();
+    NSArray<UIWindow *> *roots = AppWindows();
+    if (roots.count == 0) return;
+    gScans++;
 
-    NSArray<UIControl *> *btns = CollectButtons(win);
-    if (btns.count == 0) {
-        Refresh(win);
-        return;
-    }
+    NSArray<UIControl *> *btns = CollectButtons(roots);
+    gBtnCount = btns.count;
 
     UIControl *bestBtn = nil;
     OrderInfo *best = nil;
@@ -252,34 +396,55 @@ static void Tick(void) {
         }
     }
 
-    if (!best) {
-        Refresh(win);
+    if (best) {
+        gLastLine = [NSString stringWithFormat:@"候选 ¥%.1f %.1f/%.1fkm 分%.2f",
+                     best.price, best.pickup / 1000.0, best.drop / 1000.0, bestScore];
+    } else {
+        gLastLine = [NSString stringWithFormat:@"%lu 个抢单钮，无合格单",
+                     (unsigned long)btns.count];
+    }
+
+    if (!AutoGrabOn()) {
+        UpdateHUD();
         return;
     }
 
-    if (!kAutoGrab) {
-        SnatchLog(@"top %.2f price=%.1f pick=%d drop=%d", bestScore, best.price, best.pickup, best.drop);
+    if (!best) {
+        UpdateHUD();
+        Refresh(roots);
         return;
     }
 
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     NSNumber *last = gRecent[best.raw];
     if (last && now - last.doubleValue < 90) {
-        Refresh(win);
+        UpdateHUD();
+        Refresh(roots);
         return;
     }
-    if (!CanGrab(now)) return;
+    if (!CanGrab(now)) {
+        UpdateHUD();
+        return;
+    }
     for (NSString *k in gRecent.allKeys) {
         if (now - gRecent[k].doubleValue > 180) [gRecent removeObjectForKey:k];
     }
     gRecent[best.raw] = @(now);
-
-    SnatchLog(@"抢单 score=%.2f price=%.1f pick=%d drop=%d", bestScore, best.price, best.pickup, best.drop);
+    gGrabCount++;
+    gLastLine = [NSString stringWithFormat:@"抢: ¥%.1f %.1f/%.1fkm",
+                 best.price, best.pickup / 1000.0, best.drop / 1000.0];
+    UpdateHUD();
+    SnatchLog(@"抢单 score=%.2f price=%.1f pick=%d drop=%d",
+              bestScore, best.price, best.pickup, best.drop);
     [bestBtn sendActionsForControlEvents:UIControlEventTouchUpInside];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        ConfirmDialog();
+        ConfirmDialog(AppWindows());
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.90 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        ConfirmDialog(AppWindows());
     });
 }
 
@@ -298,13 +463,25 @@ static void ScheduleNext(void) {
 
 __attribute__((constructor))
 static void EleSnatchInit(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        gRecent = [NSMutableDictionary dictionary];
-        gStamps = [NSMutableArray array];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            SnatchLog(@"已启动");
-            ScheduleNext();
+    @try {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try {
+                gRecent = [NSMutableDictionary dictionary];
+                gStamps = [NSMutableArray array];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    @try {
+                        EnsureHUD();
+                        SnatchLog(@"已启动 v1.1");
+                        ScheduleNext();
+                    } @catch (NSException *e) {
+                        SnatchLog(@"启动异常: %@", e);
+                    }
+                });
+            } @catch (NSException *e) {
+                SnatchLog(@"init 异常: %@", e);
+            }
         });
-    });
+    } @catch (NSException *e) {
+    }
 }
