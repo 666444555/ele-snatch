@@ -12,7 +12,7 @@
 static const double kRefreshSec = 0.6;
 static const int kJitterMs = 250;
 static const double kMinPrice = 4.0;
-static const int kMaxPickupM = 1500;
+static const int kMaxPickupM = 4000;
 static const int kMaxDropM = 6000;
 static NSString *const kPrefDir = @"";
 static const BOOL kAutoGrabDefault = YES;
@@ -25,6 +25,7 @@ static const NSUInteger kHUDTag = 0xE1E57;
 @property (nonatomic, assign) int pickup;     // -1 = 没解析到
 @property (nonatomic, assign) int drop;
 @property (nonatomic, copy) NSString *dir;
+@property (nonatomic, assign) BOOL shunlu;
 @end
 
 @implementation OrderInfo
@@ -71,11 +72,15 @@ static NSString *TextOf(UIView *v) {
 static UIWindow *gHUD;
 static UILabel *gStatusLabel;
 static UIButton *gToggleBtn;
+static UIButton *gShunluBtn;
 static NSUInteger gScans, gBtnCount, gGrabCount;
+static NSUInteger gShunluCount;
 static NSString *gLastLine = @"等待页面…";
 
 static BOOL AutoGrabOn(void);
 static void SetAutoGrab(BOOL on);
+static BOOL OnlyShunlu(void);
+static void SetOnlyShunlu(BOOL on);
 static void UpdateHUD(void);
 
 @interface SnatchHUD : NSObject
@@ -84,6 +89,10 @@ static void UpdateHUD(void);
 @implementation SnatchHUD
 - (void)toggle:(id)sender {
     SetAutoGrab(!AutoGrabOn());
+    UpdateHUD();
+}
+- (void)toggleShunlu:(id)sender {
+    SetOnlyShunlu(!OnlyShunlu());
     UpdateHUD();
 }
 - (void)pan:(UIPanGestureRecognizer *)g {
@@ -107,16 +116,32 @@ static void SetAutoGrab(BOOL on) {
     [d synchronize];
 }
 
+static BOOL OnlyShunlu(void) {
+    NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"snatch.onlyShunlu"];
+    return v ? v.boolValue : NO;
+}
+
+static void SetOnlyShunlu(BOOL on) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:on forKey:@"snatch.onlyShunlu"];
+    [d synchronize];
+}
+
 static void UpdateHUD(void) {
     if (!gStatusLabel) return;
     BOOL on = AutoGrabOn();
-    gStatusLabel.text = [NSString stringWithFormat:@"扫描 %lu 次 | 抢单钮 %lu | 已点 %lu\n%@",
+    gStatusLabel.text = [NSString stringWithFormat:@"扫 %lu | 钮 %lu | 顺路 %lu | 已点 %lu\n%@",
                          (unsigned long)gScans, (unsigned long)gBtnCount,
-                         (unsigned long)gGrabCount, gLastLine];
+                         (unsigned long)gShunluCount, (unsigned long)gGrabCount, gLastLine];
     [gToggleBtn setTitle:(on ? @"自动抢：开（点我暂停）" : @"自动抢：关（点我开启）")
                 forState:UIControlStateNormal];
     gToggleBtn.backgroundColor = on ? [UIColor colorWithRed:0.78 green:0.16 blue:0.16 alpha:0.9]
                                     : [UIColor colorWithWhite:1.0 alpha:0.16];
+    BOOL only = OnlyShunlu();
+    [gShunluBtn setTitle:(only ? @"只看顺路：开（点我关）" : @"只看顺路：关（点我开）")
+                forState:UIControlStateNormal];
+    gShunluBtn.backgroundColor = only ? [UIColor colorWithRed:0.16 green:0.42 blue:0.78 alpha:0.9]
+                                      : [UIColor colorWithWhite:1.0 alpha:0.16];
 }
 
 static void EnsureHUD(void) {
@@ -129,7 +154,7 @@ static void EnsureHUD(void) {
 
     UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
     w.tag = kHUDTag;
-    w.frame = CGRectMake(10, 64, 238, 96);
+    w.frame = CGRectMake(10, 64, 238, 130);
     w.windowLevel = UIWindowLevelAlert + 1;
     w.backgroundColor = [UIColor clearColor];
 
@@ -159,6 +184,15 @@ static void EnsureHUD(void) {
     [gToggleBtn addTarget:gHUDTarget action:@selector(toggle:)
          forControlEvents:UIControlEventTouchUpInside];
     [box addSubview:gToggleBtn];
+
+    gShunluBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gShunluBtn.frame = CGRectMake(10, 92, 218, 29);
+    gShunluBtn.layer.cornerRadius = 7;
+    gShunluBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+    [gShunluBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [gShunluBtn addTarget:gHUDTarget action:@selector(toggleShunlu:)
+         forControlEvents:UIControlEventTouchUpInside];
+    [box addSubview:gShunluBtn];
 
     UIPanGestureRecognizer *pan =
         [[UIPanGestureRecognizer alloc] initWithTarget:gHUDTarget action:@selector(pan:)];
@@ -288,6 +322,7 @@ static OrderInfo *ParseOrder(NSArray<NSString *> *texts) {
     o.pickup = d.count > 0 ? d[0].intValue : -1;
     o.drop = d.count > 1 ? d[1].intValue : -1;
     o.dir = DirectionOf(raw);
+    o.shunlu = [raw containsString:@"顺路"];
     return o;
 }
 
@@ -303,10 +338,18 @@ static double ScoreOf(OrderInfo *o) {
     double s = o.price / MAX(0.8, km);
     int pick = o.pickup > 0 ? o.pickup : kMaxPickupM;
     s += (1.0 - MIN((double)pick / kMaxPickupM, 1.0)) * 0.8;
+    if (o.shunlu) s += 2.0;
     if (kPrefDir.length && o.dir.length) {
         s += ([o.dir containsString:kPrefDir] || [kPrefDir containsString:o.dir]) ? 1.2 : -0.4;
     }
     return s;
+}
+
+static BOOL IsShunlu(OrderInfo *o) {
+    if (o.shunlu) return YES;
+    if (kPrefDir.length && o.dir.length &&
+        ([o.dir containsString:kPrefDir] || [kPrefDir containsString:o.dir])) return YES;
+    return NO;
 }
 
 static BOOL CanGrab(NSTimeInterval now) {
@@ -380,6 +423,7 @@ static void Tick(void) {
 
     NSArray<UIControl *> *btns = CollectButtons(roots);
     gBtnCount = btns.count;
+    gShunluCount = 0;
 
     UIControl *bestBtn = nil;
     OrderInfo *best = nil;
@@ -388,6 +432,8 @@ static void Tick(void) {
     for (UIControl *b in btns) {
         OrderInfo *o = ParseOrder(CardTexts(b));
         if (!o || !Passes(o)) continue;
+        if (IsShunlu(o)) gShunluCount++;
+        if (OnlyShunlu() && !IsShunlu(o)) continue;
         double s = ScoreOf(o);
         if (s > bestScore) {
             bestScore = s;
@@ -397,7 +443,8 @@ static void Tick(void) {
     }
 
     if (best) {
-        gLastLine = [NSString stringWithFormat:@"候选 ¥%.1f %.1f/%.1fkm 分%.2f",
+        gLastLine = [NSString stringWithFormat:@"候选%@ ¥%.1f %.1f/%.1fkm 分%.2f",
+                     IsShunlu(best) ? @"[顺路]" : @"",
                      best.price, best.pickup / 1000.0, best.drop / 1000.0, bestScore];
     } else {
         gLastLine = [NSString stringWithFormat:@"%lu 个抢单钮，无合格单",
