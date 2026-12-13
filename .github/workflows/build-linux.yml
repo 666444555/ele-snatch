@@ -49,11 +49,14 @@ jobs:
       - name: Commit dylib back
         run: |
           git config user.name "ci"
-          git config user.email "ci@local"
+          git config user.email "ci@users.noreply.github.com"
           git add -f EleSnatch.dylib
           if git diff --cached --quiet; then
             echo "no change"
             exit 0
           fi
           git commit -m "ci: build dylib (linux) [skip ci]"
-          git push
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push && break
+            echo "push retry $i"; sleep 5
+          done
