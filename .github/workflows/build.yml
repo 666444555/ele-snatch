@@ -7,6 +7,8 @@ on:
 jobs:
   build:
     runs-on: macos-14
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -41,3 +43,15 @@ jobs:
         with:
           name: EleSnatch-dylib
           path: EleSnatch.dylib
+
+      - name: Commit dylib back
+        run: |
+          git config user.name "ci"
+          git config user.email "ci@local"
+          git add -f EleSnatch.dylib
+          if git diff --cached --quiet; then
+            echo "no change"
+            exit 0
+          fi
+          git commit -m "ci: build dylib [skip ci]"
+          git push
