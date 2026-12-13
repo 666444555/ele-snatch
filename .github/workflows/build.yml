@@ -13,6 +13,7 @@ jobs:
       - name: Build dylib
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          set +e
           xcrun --sdk iphoneos clang \
             -arch arm64 -arch arm64e \
             -miphoneos-version-min=14.0 \
@@ -20,6 +21,18 @@ jobs:
             -dynamiclib -fobjc-arc -O2 \
             -framework UIKit -framework Foundation \
             Snatch.m -o EleSnatch.dylib
+          if [ ! -f EleSnatch.dylib ]; then
+            echo "arm64e build failed, retry arm64 only"
+            xcrun --sdk iphoneos clang \
+              -arch arm64 \
+              -miphoneos-version-min=14.0 \
+              -isysroot "$SDK" \
+              -dynamiclib -fobjc-arc -O2 \
+              -framework UIKit -framework Foundation \
+              Snatch.m -o EleSnatch.dylib
+          fi
+          set -e
+          test -f EleSnatch.dylib
           file EleSnatch.dylib
           lipo -info EleSnatch.dylib
           otool -L EleSnatch.dylib | head -5
