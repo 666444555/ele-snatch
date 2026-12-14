@@ -1,6 +1,6 @@
 Package: com.local.elesnatch
 Name: EleSnatch
-Version: 1.3.0
+Version: 1.4.0
 Architecture: iphoneos-arm
 Description: local order snatch helper dylib
 Maintainer: local
