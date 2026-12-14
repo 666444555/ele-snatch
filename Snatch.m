@@ -1,8 +1,9 @@
-// EleSnatch v1.7 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v1.8 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
 // v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
 // v1.6: 空列表也点「刷新订单」；补 attributedTitle；HUD 加合格计数。
 // v1.7: 刷新只认「刷新订单/刷新列表」并取最靠下的可见控件；兜底先回顶再下拉；日志带控件类与 y。
+// v1.8: HUD 直接显示刷新结果；文字找不到时按结构点底部最大 UIControl。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -95,6 +96,7 @@ static NSUInteger gScans, gBtnCount, gGrabCount;
 static NSUInteger gShunluCount;
 static NSUInteger gPassCount;
 static NSString *gLastLine = @"等待页面…";
+static NSString *gRefreshInfo = @"刷: -";
 static NSTimeInterval gLastRefresh;
 static NSTimeInterval gLastRefreshLog;
 static BOOL gIntroDone;
@@ -326,7 +328,7 @@ static void ShowBanner(void) {
     l.textColor = [UIColor whiteColor];
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
     l.textAlignment = NSTextAlignmentCenter;
-    l.text = @"EleSnatch v1.7 已加载 · 正在扫描";
+    l.text = @"EleSnatch v1.8 已加载 · 正在扫描";
     [host addSubview:l];
     [host bringSubviewToFront:l];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
@@ -561,24 +563,65 @@ static BOOL PressRefreshControl(NSArray<UIWindow *> *roots) {
             }
         });
     }
-    if (!best) return NO;
+    if (!best) {
+        gRefreshInfo = @"刷:未找到";
+        return NO;
+    }
     NSTimeInterval t = [NSDate date].timeIntervalSince1970;
     BOOL verbose = (t - gLastRefreshLog > 15.0);
     if (verbose) gLastRefreshLog = t;
     UIView *p = best;
     for (int i = 0; i < 6 && p; i++, p = p.superview) {
         if ([p isKindOfClass:[UIControl class]]) {
-            [(UIControl *)p sendActionsForControlEvents:UIControlEventTouchUpInside];
+            UIControl *c = (UIControl *)p;
+            gRefreshInfo = [NSString stringWithFormat:@"刷:%@ y=%.0f %@",
+                            NSStringFromClass([best class]), bestY, c.enabled ? @"ok" : @"disabled"];
+            [c sendActionsForControlEvents:UIControlEventTouchUpInside];
             if (verbose) SnatchLog(@"点刷新 [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
             return YES;
         }
     }
     if ([best accessibilityActivate]) {
+        gRefreshInfo = [NSString stringWithFormat:@"刷:%@ y=%.0f ax",
+                        NSStringFromClass([best class]), bestY];
         if (verbose) SnatchLog(@"点刷新(ax) [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
         return YES;
     }
+    gRefreshInfo = [NSString stringWithFormat:@"刷:%@ y=%.0f 点不动",
+                    NSStringFromClass([best class]), bestY];
     if (verbose) SnatchLog(@"刷新控件点不动 [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
     return NO;
+}
+
+static BOOL PressBottomControl(NSArray<UIWindow *> *roots) {
+    __block UIControl *best = nil;
+    __block CGFloat bestArea = 0;
+    __block CGFloat bestY = 0;
+    for (UIWindow *root in roots) {
+        CGFloat h = root.bounds.size.height;
+        WalkSkip(root, gPanel, ^(UIView *v) {
+            if (![v isKindOfClass:[UIControl class]]) return;
+            if (v.hidden || v.alpha < 0.01) return;
+            CGRect r = [v convertRect:v.bounds toView:root];
+            if (r.size.width < 80 || r.size.height < 24) return;
+            CGFloat cy = r.origin.y + r.size.height / 2.0;
+            if (cy < h * 0.72) return;
+            CGFloat area = r.size.width * r.size.height;
+            if (area > bestArea) {
+                bestArea = area;
+                best = (UIControl *)v;
+                bestY = cy;
+            }
+        });
+    }
+    if (!best) {
+        gRefreshInfo = @"刷:结构无";
+        return NO;
+    }
+    gRefreshInfo = [NSString stringWithFormat:@"结构:%@ y=%.0f %@",
+                    NSStringFromClass([best class]), bestY, best.enabled ? @"ok" : @"disabled"];
+    [best sendActionsForControlEvents:UIControlEventTouchUpInside];
+    return YES;
 }
 
 static BOOL OnOrderHall(NSArray<UIWindow *> *roots) {
@@ -603,6 +646,10 @@ static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
         gLastRefresh = now;
         return;
     }
+    if (PressBottomControl(roots)) {
+        gLastRefresh = now;
+        return;
+    }
     __block UIRefreshControl *rc = nil;
     __block UIScrollView *sv = nil;
     for (UIWindow *root in roots) {
@@ -620,6 +667,7 @@ static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
     }
     if (sv) {
         gLastRefresh = now;
+        gRefreshInfo = @"刷:下拉";
         if (sv.contentOffset.y > 1.0) {
             [sv setContentOffset:CGPointMake(sv.contentOffset.x, 0) animated:YES];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
@@ -734,6 +782,8 @@ static void Tick(void) {
         gLastLine = [NSString stringWithFormat:@"候选%@ ¥%.1f %.1f/%.1fkm 分%.2f",
                      IsShunlu(best) ? @"[顺路]" : @"",
                      best.price, best.pickup / 1000.0, best.drop / 1000.0, bestScore];
+    } else if (btns.count == 0) {
+        gLastLine = [NSString stringWithFormat:@"钮0 · %@", gRefreshInfo];
     } else {
         gLastLine = [NSString stringWithFormat:@"钮%lu 解析%lu 合格%lu · %@",
                      (unsigned long)btns.count, (unsigned long)parsed,
@@ -748,6 +798,7 @@ static void Tick(void) {
     if (!best) {
         UpdateHUD();
         MaybeRefresh(roots, OnOrderHall(roots) || btns.count > 0);
+        UpdateHUD();
         return;
     }
 
@@ -808,7 +859,7 @@ static void EleSnatchInit(void) {
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v1.7");
+                        SnatchLog(@"已启动 v1.8");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
