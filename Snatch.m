@@ -1,10 +1,11 @@
-// EleSnatch v1.9 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v2.0 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
 // v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
 // v1.6: 空列表也点「刷新订单」；补 attributedTitle；HUD 加合格计数。
 // v1.7: 刷新只认「刷新订单/刷新列表」并取最靠下的可见控件；兜底先回顶再下拉；日志带控件类与 y。
 // v1.8: HUD 直接显示刷新结果；文字找不到时按结构点底部最大 UIControl。
 // v1.9: 自绘按钮走手势 target/action 或无障碍元素激活；HUD 显示用的哪条路。
+// v2.0: 复制诊断(视图树+网络)、直接调 VC 刷新方法、无障碍元素激活、放宽距离门槛。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -17,9 +18,9 @@
 
 static const double kRefreshSec = 0.6;
 static const int kJitterMs = 250;
-static const double kMinPrice = 4.0;
-static const int kMaxPickupM = 2000;
-static const int kMaxDropM = 4000;
+static const double kMinPrice = 3.0;
+static const int kMaxPickupM = 3000;
+static const int kMaxDropM = 6000;
 static NSString *const kPrefDir = @"";
 static const BOOL kAutoGrabDefault = YES;
 static const int kMaxGrabPerMin = 6;
@@ -45,6 +46,51 @@ static void SnatchLog(NSString *fmt, ...) {
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     NSLog(@"[snatch] %@", msg);
+}
+
+// ---------- 网络请求记录（诊断用，只留最近 40 条） ----------
+static NSMutableArray<NSString *> *gNetLog;
+
+static void NetLogAdd(NSString *s) {
+    if (!s.length) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gNetLog = [NSMutableArray array]; });
+    @synchronized (gNetLog) {
+        [gNetLog addObject:s];
+        while (gNetLog.count > 40) [gNetLog removeObjectAtIndex:0];
+    }
+}
+
+@interface NSURLSession (EleSnatchNetLog)
+@end
+@implementation NSURLSession (EleSnatchNetLog)
+- (NSURLSessionDataTask *)snatch_dataTaskWithRequest:(NSURLRequest *)request
+                                   completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler {
+    NSString *m = request.HTTPMethod ?: @"GET";
+    NSString *u = request.URL.absoluteString ?: @"";
+    NSString *b = request.HTTPBody ? [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding] : @"";
+    if (b.length > 200) b = [b substringToIndex:200];
+    NetLogAdd([NSString stringWithFormat:@"-> %@ %@ %@", m, u, b]);
+    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+        NSString *body = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+        if (body.length > 260) body = [body substringToIndex:260];
+        NetLogAdd([NSString stringWithFormat:@"<- %ld %@ %@%@", (long)code, u, body ?: @"",
+                   err ? [NSString stringWithFormat:@" err=%@", err.localizedDescription] : @""]);
+        if (handler) handler(data, resp, err);
+    };
+    return [self snatch_dataTaskWithRequest:request completionHandler:wrap];
+}
+@end
+
+static void InstallNetLog(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class c = [NSURLSession class];
+        Method a = class_getInstanceMethod(c, @selector(dataTaskWithRequest:completionHandler:));
+        Method b = class_getInstanceMethod(c, @selector(snatch_dataTaskWithRequest:completionHandler:));
+        if (a && b) method_exchangeImplementations(a, b);
+    });
 }
 
 static void Walk(UIView *v, void (^cb)(UIView *)) {
@@ -111,6 +157,7 @@ static void SetOnlyShunlu(BOOL on);
 static void UpdateHUD(void);
 static void SavePanelPos(void);
 static void SetPanelExpanded(BOOL expanded);
+static NSString *BuildDiag(void);
 
 @interface SnatchHUD : NSObject
 @end
@@ -123,6 +170,19 @@ static void SetPanelExpanded(BOOL expanded);
 - (void)toggleShunlu:(id)sender {
     SetOnlyShunlu(!OnlyShunlu());
     UpdateHUD();
+}
+
+- (void)dump:(id)sender {
+    NSString *diag = BuildDiag();
+    [UIPasteboard generalPasteboard].string = diag;
+    if (gShunluBtn) {
+        [gShunluBtn setTitle:@"已复制 去粘贴" forState:UIControlStateNormal];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [gShunluBtn setTitle:@"复制诊断" forState:UIControlStateNormal];
+        });
+    }
+    SnatchLog(@"诊断已复制 %lu 字节", (unsigned long)diag.length);
 }
 - (void)expand:(id)sender {
     SetPanelExpanded(YES);
@@ -225,11 +285,7 @@ static void UpdateHUD(void) {
                                         : [UIColor colorWithWhite:1.0 alpha:0.16];
     }
     if (gShunluBtn) {
-        BOOL only = OnlyShunlu();
-        [gShunluBtn setTitle:(only ? @"只看顺路：开（点我关）" : @"只看顺路：关（点我开）")
-                    forState:UIControlStateNormal];
-        gShunluBtn.backgroundColor = only ? [UIColor colorWithRed:0.16 green:0.42 blue:0.78 alpha:0.9]
-                                          : [UIColor colorWithWhite:1.0 alpha:0.16];
+        gShunluBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
     }
     if (gPillBtn) {
         gPillBtn.backgroundColor = on ? [UIColor colorWithRed:0.78 green:0.16 blue:0.16 alpha:0.95]
@@ -269,7 +325,8 @@ static void BuildPanel(void) {
     gShunluBtn.layer.cornerRadius = 6;
     gShunluBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
     [gShunluBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [gShunluBtn addTarget:gHUDTarget action:@selector(toggleShunlu:)
+    [gShunluBtn setTitle:@"复制诊断" forState:UIControlStateNormal];
+    [gShunluBtn addTarget:gHUDTarget action:@selector(dump:)
          forControlEvents:UIControlEventTouchUpInside];
     [gExpandedBox addSubview:gShunluBtn];
 
@@ -342,7 +399,7 @@ static void ShowBanner(void) {
     l.textColor = [UIColor whiteColor];
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
     l.textAlignment = NSTextAlignmentCenter;
-    l.text = @"EleSnatch v1.9 已加载 · 正在扫描";
+    l.text = @"EleSnatch v2.0 已加载 · 正在扫描";
     [host addSubview:l];
     [host bringSubviewToFront:l];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
@@ -687,6 +744,162 @@ static BOOL WebViewRefresh(NSArray<UIWindow *> *roots) {
     return YES;
 }
 
+static UIViewController *TopVC(void) {
+    UIWindow *w = HostWindow();
+    UIViewController *vc = w.rootViewController;
+    for (int i = 0; i < 8 && vc; i++) {
+        UIViewController *next = vc.presentedViewController;
+        if (!next && [vc isKindOfClass:[UINavigationController class]]) {
+            next = ((UINavigationController *)vc).topViewController;
+        }
+        if (!next && [vc isKindOfClass:[UITabBarController class]]) {
+            next = ((UITabBarController *)vc).selectedViewController;
+        }
+        if (!next) break;
+        vc = next;
+    }
+    return vc;
+}
+
+static void DumpViewTree(UIView *v, int depth, int *budget, NSMutableString *out) {
+    if (depth > 14 || *budget <= 0) return;
+    if (v == gPanel || [v isDescendantOfView:gPanel]) return;
+    CGRect r = [v convertRect:v.bounds toView:nil];
+    if (r.size.width < 0.5 && r.size.height < 0.5) return;
+    (*budget)--;
+    NSString *pad = [@"" stringByPaddingToLength:(NSUInteger)(depth * 2) withString:@" " startingAtIndex:0];
+    NSString *t = TextOf(v);
+    if (t.length > 20) t = [t substringToIndex:20];
+    t = [t stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    NSMutableString *extra = [NSMutableString string];
+    if (v.hidden) [extra appendString:@" hidden"];
+    if (v.gestureRecognizers.count) [extra appendFormat:@" g=%lu", (unsigned long)v.gestureRecognizers.count];
+    if (v.isAccessibilityElement) [extra appendString:@" ax"];
+    if ([v isKindOfClass:[UIControl class]]) [extra appendString:@" ctl"];
+    [out appendFormat:@"%@%@ (%.0f,%.0f %.0fx%.0f)%@%@\n", pad, NSStringFromClass([v class]),
+        r.origin.x, r.origin.y, r.size.width, r.size.height, extra,
+        t.length ? [NSString stringWithFormat:@" \"%@\"", t] : @""];
+    for (UIView *sub in v.subviews) DumpViewTree(sub, depth + 1, budget, out);
+}
+
+static NSString *BuildDiag(void) {
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"=== EleSnatch v2.0 ===\nHUD: %@\n", gStatusLabel.text ?: @""];
+    UIViewController *vc = TopVC();
+    [out appendFormat:@"VC: %@\n", vc ? NSStringFromClass([vc class]) : @"nil"];
+    [out appendString:@"--- VIEW ---\n"];
+    int budget = 420;
+    for (UIWindow *w in AppWindows()) {
+        [out appendFormat:@"WINDOW %@ %.0fx%.0f\n", NSStringFromClass([w class]),
+            w.bounds.size.width, w.bounds.size.height];
+        DumpViewTree(w, 1, &budget, out);
+        if (budget <= 0) {
+            [out appendString:@"...(truncated)\n"];
+            break;
+        }
+    }
+    [out appendString:@"--- NET ---\n"];
+    @synchronized (gNetLog) {
+        if (!gNetLog.count) [out appendString:@"(empty)\n"];
+        for (NSString *line in gNetLog) {
+            [out appendString:line];
+            [out appendString:@"\n"];
+        }
+    }
+    return out;
+}
+
+// 无障碍元素（自绘按钮常把自己暴露成 UIAccessibilityElement，激活等同点一下）
+static BOOL AxScanBottom(NSArray<UIWindow *> *roots, NSString **info) {
+    for (UIWindow *root in roots) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+        int guard = 0;
+        while (stack.count && guard++ < 900) {
+            id obj = stack.lastObject;
+            [stack removeLastObject];
+            NSArray *els = nil;
+            if ([obj isKindOfClass:[UIView class]]) {
+                UIView *v = (UIView *)obj;
+                CGRect r = [v convertRect:v.bounds toView:root];
+                if (r.origin.y + r.size.height > root.bounds.size.height * 0.55) {
+                    NSArray *axEls = nil;
+                    @try { axEls = [v accessibilityElements]; } @catch (NSException *e) { }
+                    for (id e in axEls) {
+                        NSString *label = nil;
+                        @try { label = [e accessibilityLabel]; } @catch (NSException *e) { }
+                        if (label.length && [label containsString:@"刷新"]) {
+                            BOOL ok = NO;
+                            @try { ok = [e accessibilityActivate]; } @catch (NSException *e) { }
+                            if (ok) {
+                                *info = [NSString stringWithFormat:@"ax元素 %@", label];
+                                return YES;
+                            }
+                        }
+                    }
+                }
+                els = v.subviews;
+            }
+            for (id e in els) {
+                if ([e isKindOfClass:[UIView class]]) [stack addObject:e];
+            }
+        }
+    }
+    return NO;
+}
+
+// 直接调用当前页面里名字像“刷新”的无参方法（自绘按钮最终也会落到这类方法）
+static BOOL CallRefreshMethod(void) {
+    NSMutableArray<UIViewController *> *vcs = [NSMutableArray array];
+    UIViewController *vc = TopVC();
+    for (int i = 0; i < 8 && vc; i++) {
+        [vcs addObject:vc];
+        if (vc.presentedViewController) { vc = vc.presentedViewController; continue; }
+        if ([vc isKindOfClass:[UINavigationController class]] &&
+            ((UINavigationController *)vc).topViewController) {
+            vc = ((UINavigationController *)vc).topViewController;
+            continue;
+        }
+        if ([vc isKindOfClass:[UITabBarController class]] &&
+            ((UITabBarController *)vc).selectedViewController) {
+            vc = ((UITabBarController *)vc).selectedViewController;
+            continue;
+        }
+        break;
+    }
+    for (UIViewController *v in [vcs copy]) {
+        for (UIViewController *c in v.childViewControllers) [vcs addObject:c];
+    }
+    NSArray<NSString *> *keys = @[@"refresh", @"reload", @"loadorder", @"requestorder",
+                                  @"fetchorder", @"pullorder", @"onrefresh"];
+    for (UIViewController *v in vcs) {
+        for (Class cls = [v class]; cls && cls != [UIViewController class]; cls = class_getSuperclass(cls)) {
+            unsigned int n = 0;
+            Method *ms = class_copyMethodList(cls, &n);
+            for (unsigned int i = 0; i < n; i++) {
+                SEL sel = method_getName(ms[i]);
+                NSString *name = NSStringFromSelector(sel).lowercaseString;
+                BOOL hit = NO;
+                for (NSString *k in keys) {
+                    if ([name containsString:k]) { hit = YES; break; }
+                }
+                if (!hit) continue;
+                if (method_getNumberOfArguments(ms[i]) != 2) continue;
+                @try {
+                    ((void (*)(id, SEL))objc_msgSend)(v, sel);
+                    SnatchLog(@"调用刷新方法 %@", NSStringFromSelector(sel));
+                    gRefreshInfo = [NSString stringWithFormat:@"刷:VC %@", NSStringFromSelector(sel)];
+                    free(ms);
+                    return YES;
+                } @catch (NSException *e) {
+                    SnatchLog(@"刷新方法异常 %@", e);
+                }
+            }
+            free(ms);
+        }
+    }
+    return NO;
+}
+
 static BOOL PressRefreshControl(NSArray<UIWindow *> *roots) {
     __block UIView *best = nil;
     __block CGFloat bestY = -1;
@@ -766,6 +979,15 @@ static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
     NSString *info = nil;
     if (ProbeBottomTap(roots, &info)) {
         gRefreshInfo = [NSString stringWithFormat:@"刷:%@", info ?: @"hit"];
+        gLastRefresh = now;
+        return;
+    }
+    if (AxScanBottom(roots, &info)) {
+        gRefreshInfo = [NSString stringWithFormat:@"刷:%@", info ?: @"ax"];
+        gLastRefresh = now;
+        return;
+    }
+    if (CallRefreshMethod()) {
         gLastRefresh = now;
         return;
     }
@@ -983,11 +1205,12 @@ static void EleSnatchInit(void) {
                 gRecent = [NSMutableDictionary dictionary];
                 gStamps = [NSMutableArray array];
                 MigrateV19();
+                InstallNetLog();
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v1.9");
+                        SnatchLog(@"已启动 v2.0");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
