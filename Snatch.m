@@ -1,10 +1,11 @@
-// EleSnatch v2.1 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v2.2 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
 // v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
 // v1.6: 空列表也点「刷新订单」；补 attributedTitle；HUD 加合格计数。
 // v1.7: 刷新只认「刷新订单/刷新列表」并取最靠下的可见控件；兜底先回顶再下拉；日志带控件类与 y。
 // v1.8: HUD 直接显示刷新结果；文字找不到时按结构点底部最大 UIControl。
 // v1.9: 自绘按钮走手势 target/action 或无障碍元素激活；HUD 显示用的哪条路。
+// v2.2: 手势两段匹配（自定义 Tap 类/动作名）；诊断加抢单候选列表。
 // v2.1: 识别「接受转单」类按钮；点单走手势兜底。
 // v2.0: 复制诊断(视图树+网络)、直接调 VC 刷新方法、无障碍元素激活、放宽距离门槛。
 
@@ -400,7 +401,7 @@ static void ShowBanner(void) {
     l.textColor = [UIColor whiteColor];
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
     l.textAlignment = NSTextAlignmentCenter;
-    l.text = @"EleSnatch v2.1 已加载 · 正在扫描";
+    l.text = @"EleSnatch v2.2 已加载 · 正在扫描";
     [host addSubview:l];
     [host bringSubviewToFront:l];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
@@ -473,6 +474,7 @@ static BOOL IsGrabText(NSString *t) {
     if ([t containsString:@"接单"]) return YES;
     if ([t containsString:@"接受转单"] || [t containsString:@"接受订单"]) return YES;
     if ([t containsString:@"立即接"]) return YES;
+    if (t.length <= 6 && [t containsString:@"接受"]) return YES;
     return NO;
 }
 
@@ -652,28 +654,42 @@ static SEL GestureActionOf(id t) {
     return NULL;
 }
 
+static BOOL FireRecognizer(UIGestureRecognizer *g, BOOL tapLike) {
+    NSArray *targets = nil;
+    @try { targets = [g valueForKey:@"_targets"]; } @catch (NSException *e) { }
+    for (id t in targets) {
+        id target = GestureTargetOf(t);
+        SEL sel = GestureActionOf(t);
+        if (!target || !sel || ![target respondsToSelector:sel]) continue;
+        NSString *sn = NSStringFromSelector(sel).lowercaseString;
+        BOOL ok = tapLike || [sn containsString:@"tap"] || [sn containsString:@"click"] ||
+                  [sn containsString:@"press"] || [sn containsString:@"touch"] ||
+                  [sn containsString:@"select"];
+        if (!ok) continue;
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(target, sel, g);
+            SnatchLog(@"手势点击 %@ - %@ (host %@)",
+                      NSStringFromClass([target class]), NSStringFromSelector(sel),
+                      NSStringFromClass([g.view class]));
+            return YES;
+        } @catch (NSException *e) {
+            SnatchLog(@"手势异常 %@", e);
+        }
+    }
+    return NO;
+}
+
 static BOOL FireTapGesture(UIView *v) {
-    UIView *n = v;
-    for (int i = 0; i < 8 && n; i++, n = n.superview) {
-        for (UIGestureRecognizer *g in n.gestureRecognizers) {
-            if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
-            if (!g.enabled) continue;
-            NSArray *targets = nil;
-            @try { targets = [g valueForKey:@"_targets"]; } @catch (NSException *e) { }
-            for (id t in targets) {
-                id target = GestureTargetOf(t);
-                SEL sel = GestureActionOf(t);
-                if (!target || !sel || ![target respondsToSelector:sel]) continue;
-                @try {
-                    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, g);
-                    SnatchLog(@"手势点击 %@ - %@ (host %@)",
-                              NSStringFromClass([target class]),
-                              NSStringFromSelector(sel),
-                              NSStringFromClass([n class]));
-                    return YES;
-                } @catch (NSException *e) {
-                    SnatchLog(@"手势异常 %@", e);
-                }
+    for (int pass = 0; pass < 2; pass++) {
+        UIView *n = v;
+        for (int i = 0; i < 8 && n; i++, n = n.superview) {
+            for (UIGestureRecognizer *g in n.gestureRecognizers) {
+                if (!g.enabled) continue;
+                BOOL tapLike = [g isKindOfClass:[UITapGestureRecognizer class]] ||
+                               [NSStringFromClass([g class]) containsString:@"Tap"];
+                if (pass == 0 && !tapLike) continue;
+                if (pass == 1 && tapLike) continue;
+                if (FireRecognizer(g, tapLike)) return YES;
             }
         }
     }
@@ -804,6 +820,23 @@ static NSString *BuildDiag(void) {
             break;
         }
     }
+    [out appendString:@"--- GRAB CANDIDATES ---\n"];
+    __block int cand = 0;
+    for (UIWindow *w in AppWindows()) {
+        WalkSkip(w, gPanel, ^(UIView *v) {
+            if (cand >= 20) return;
+            NSString *t = TextOf(v);
+            if (!t.length || t.length > 24) return;
+            if (!([t containsString:@"抢"] || [t containsString:@"接单"] ||
+                  [t containsString:@"接受"])) return;
+            CGRect r = [v convertRect:v.bounds toView:nil];
+            [out appendFormat:@"%@ (%.0f,%.0f %.0fx%.0f) g=%lu \"%@\"\n",
+                NSStringFromClass([v class]), r.origin.x, r.origin.y, r.size.width, r.size.height,
+                (unsigned long)v.gestureRecognizers.count, t];
+            cand++;
+        });
+    }
+    if (!cand) [out appendString:@"(none)\n"];
     [out appendString:@"--- NET ---\n"];
     @synchronized (gNetLog) {
         if (!gNetLog.count) [out appendString:@"(empty)\n"];
@@ -1223,7 +1256,7 @@ static void EleSnatchInit(void) {
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v2.1");
+                        SnatchLog(@"已启动 v2.2");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
