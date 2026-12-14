@@ -1,10 +1,11 @@
-// EleSnatch v2.0 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v2.1 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
 // v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
 // v1.6: 空列表也点「刷新订单」；补 attributedTitle；HUD 加合格计数。
 // v1.7: 刷新只认「刷新订单/刷新列表」并取最靠下的可见控件；兜底先回顶再下拉；日志带控件类与 y。
 // v1.8: HUD 直接显示刷新结果；文字找不到时按结构点底部最大 UIControl。
 // v1.9: 自绘按钮走手势 target/action 或无障碍元素激活；HUD 显示用的哪条路。
+// v2.1: 识别「接受转单」类按钮；点单走手势兜底。
 // v2.0: 复制诊断(视图树+网络)、直接调 VC 刷新方法、无障碍元素激活、放宽距离门槛。
 
 #import <UIKit/UIKit.h>
@@ -399,7 +400,7 @@ static void ShowBanner(void) {
     l.textColor = [UIColor whiteColor];
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
     l.textAlignment = NSTextAlignmentCenter;
-    l.text = @"EleSnatch v2.0 已加载 · 正在扫描";
+    l.text = @"EleSnatch v2.1 已加载 · 正在扫描";
     [host addSubview:l];
     [host bringSubviewToFront:l];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
@@ -462,13 +463,16 @@ static NSArray<UIWindow *> *AppWindows(void) {
 }
 
 static BOOL IsGrabText(NSString *t) {
-    if (!t.length || t.length > 6) return NO;
+    if (!t.length || t.length > 10) return NO;
     if ([t containsString:@"抢单中"] || [t containsString:@"待抢单"] ||
-        [t containsString:@"抢单大厅"]) return NO;
+        [t containsString:@"抢单大厅"] || [t containsString:@"已接"] ||
+        [t containsString:@"待接"] || [t containsString:@"接单中"] ||
+        [t containsString:@"已抢"] || [t containsString:@"完成"] ||
+        [t containsString:@"取消"]) return NO;
     if ([t containsString:@"抢"]) return YES;
-    if ([t containsString:@"接单"] &&
-        ![t containsString:@"已"] && ![t containsString:@"待"] &&
-        ![t containsString:@"完成"] && ![t containsString:@"取消"]) return YES;
+    if ([t containsString:@"接单"]) return YES;
+    if ([t containsString:@"接受转单"] || [t containsString:@"接受订单"]) return YES;
+    if ([t containsString:@"立即接"]) return YES;
     return NO;
 }
 
@@ -486,7 +490,9 @@ static NSArray<UIView *> *CollectButtons(NSArray<UIWindow *> *roots) {
                     if ([p isKindOfClass:[UIControl class]]) { hit = p; break; }
                     if (p.isAccessibilityElement &&
                         (p.accessibilityTraits & UIAccessibilityTraitButton)) { hit = p; break; }
+                    if (p.gestureRecognizers.count) { hit = p; break; }
                 }
+                if (!hit && v.gestureRecognizers.count) hit = v;
             }
             if (hit) {
                 NSValue *k = [NSValue valueWithNonretainedObject:hit];
@@ -1040,7 +1046,8 @@ static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
 }
 
 static BOOL ConfirmDialog(NSArray<UIWindow *> *roots) {
-    NSArray<NSString *> *names = @[@"确认", @"确定", @"确认抢单", @"确定抢单", @"立即抢单"];
+    NSArray<NSString *> *names = @[@"确认", @"确定", @"确认抢单", @"确定抢单", @"立即抢单",
+                                 @"接受", @"接受转单", @"确认接受", @"确定接受"];
     __block UIControl *target = nil;
     for (UIWindow *root in roots) {
         WalkSkip(root, gPanel, ^(UIView *v) {
@@ -1073,9 +1080,15 @@ static void TapTarget(UIView *v) {
     if (!v) return;
     if ([v isKindOfClass:[UIControl class]]) {
         [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
-    } else {
-        [v accessibilityActivate];
+        SnatchLog(@"点单(控件) %@", NSStringFromClass([v class]));
+        return;
     }
+    if (FireTapGesture(v)) {
+        SnatchLog(@"点单(手势) %@", NSStringFromClass([v class]));
+        return;
+    }
+    BOOL ax = [v accessibilityActivate];
+    SnatchLog(@"点单(ax=%d) %@", ax, NSStringFromClass([v class]));
 }
 
 static NSString *SampleTitles(NSArray<UIWindow *> *roots) {
@@ -1210,7 +1223,7 @@ static void EleSnatchInit(void) {
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v2.0");
+                        SnatchLog(@"已启动 v2.1");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
