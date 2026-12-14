@@ -1,4 +1,4 @@
-// EleSnatch v1.3 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v1.4 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
 // v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
 //       刷新仅在检测到抢单按钮时、且页面有 UIRefreshControl 时做，2.5s 节流。
@@ -14,7 +14,7 @@ static const double kRefreshSec = 0.6;
 static const int kJitterMs = 250;
 static const double kMinPrice = 4.0;
 static const int kMaxPickupM = 4000;
-static const int kMaxDropM = 6000;
+static const int kMaxDropM = 5000;
 static NSString *const kPrefDir = @"";
 static const BOOL kAutoGrabDefault = YES;
 static const int kMaxGrabPerMin = 6;
@@ -56,21 +56,27 @@ static void WalkSkip(UIView *v, UIView *skip, void (^cb)(UIView *)) {
 }
 
 static NSString *TextOf(UIView *v) {
-    if ([v isKindOfClass:[UILabel class]]) {
-        return ((UILabel *)v).text ?: @"";
-    }
     if ([v isKindOfClass:[UIButton class]]) {
         NSString *t = [(UIButton *)v titleForState:UIControlStateNormal];
         if (t.length) return t;
         t = [(UIButton *)v currentTitle];
         if (t.length) return t;
     }
-    if ([v isKindOfClass:[UITextField class]]) {
-        return ((UITextField *)v).text ?: @"";
+    @try {
+        id t = [v valueForKey:@"text"];
+        if ([t isKindOfClass:[NSString class]] && ((NSString *)t).length) {
+            return (NSString *)t;
+        }
+    } @catch (NSException *e) {
     }
-    if ([v isKindOfClass:[UIControl class]]) {
-        return v.accessibilityLabel ?: @"";
+    @try {
+        id t = [v valueForKey:@"attributedText"];
+        if ([t isKindOfClass:[NSAttributedString class]] && ((NSAttributedString *)t).length) {
+            return ((NSAttributedString *)t).string;
+        }
+    } @catch (NSException *e) {
     }
+    if (v.accessibilityLabel.length) return v.accessibilityLabel;
     return @"";
 }
 
@@ -333,25 +339,26 @@ static NSArray<UIWindow *> *AppWindows(void) {
 }
 
 static BOOL IsGrabText(NSString *t) {
-    if (!t.length || t.length > 8) return NO;
-    if ([t containsString:@"抢单"]) return YES;
-    if ([t isEqualToString:@"抢"]) return YES;
+    if (!t.length || t.length > 6) return NO;
+    if ([t containsString:@"抢单中"]) return NO;
+    if ([t containsString:@"抢"]) return YES;
     return NO;
 }
 
-static NSArray<UIControl *> *CollectButtons(NSArray<UIWindow *> *roots) {
-    NSMutableArray<UIControl *> *out = [NSMutableArray array];
+static NSArray<UIView *> *CollectButtons(NSArray<UIWindow *> *roots) {
+    NSMutableArray<UIView *> *out = [NSMutableArray array];
     NSMutableSet<NSValue *> *seen = [NSMutableSet set];
     for (UIWindow *root in roots) {
         WalkSkip(root, gPanel, ^(UIView *v) {
-            UIControl *hit = nil;
+            UIView *hit = nil;
             if ([v isKindOfClass:[UIControl class]] && IsGrabText(TextOf(v))) {
-                hit = (UIControl *)v;
-            } else if ([v isKindOfClass:[UILabel class]] &&
-                       IsGrabText(((UILabel *)v).text ?: @"")) {
+                hit = v;
+            } else if (IsGrabText(TextOf(v))) {
                 UIView *p = v.superview;
-                for (int i = 0; i < 4 && p; i++, p = p.superview) {
-                    if ([p isKindOfClass:[UIControl class]]) { hit = (UIControl *)p; break; }
+                for (int i = 0; i < 5 && p; i++, p = p.superview) {
+                    if ([p isKindOfClass:[UIControl class]]) { hit = p; break; }
+                    if (p.isAccessibilityElement &&
+                        (p.accessibilityTraits & UIAccessibilityTraitButton)) { hit = p; break; }
                 }
             }
             if (hit) {
@@ -366,7 +373,7 @@ static NSArray<UIControl *> *CollectButtons(NSArray<UIWindow *> *roots) {
     return out;
 }
 
-static NSArray<NSString *> *CardTexts(UIControl *btn) {
+static NSArray<NSString *> *CardTexts(UIView *btn) {
     NSArray<NSString *> *fallback = @[];
     UIView *n = btn;
     for (int up = 0; up < 8 && n; up++) {
@@ -444,8 +451,8 @@ static OrderInfo *ParseOrder(NSArray<NSString *> *texts) {
 
 static BOOL Passes(OrderInfo *o) {
     if (o.price < 0 || o.price < kMinPrice) return NO;
-    if (o.pickup < 0 || o.pickup > kMaxPickupM) return NO;
-    if (o.drop < 0 || o.drop > kMaxDropM) return NO;
+    if (o.pickup >= 0 && o.pickup > kMaxPickupM) return NO;
+    if (o.drop >= 0 && o.drop > kMaxDropM) return NO;
     return YES;
 }
 
@@ -525,23 +532,50 @@ static BOOL ConfirmDialog(NSArray<UIWindow *> *roots) {
     return NO;
 }
 
+static void TapTarget(UIView *v) {
+    if (!v) return;
+    if ([v isKindOfClass:[UIControl class]]) {
+        [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+    } else {
+        [v accessibilityActivate];
+    }
+}
+
+static NSString *SampleTitles(NSArray<UIWindow *> *roots) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (UIWindow *root in roots) {
+        WalkSkip(root, gPanel, ^(UIView *v) {
+            if (out.count >= 8) return;
+            NSString *t = TextOf(v);
+            if (!t.length || t.length > 6) return;
+            if ([out containsObject:t]) return;
+            [out addObject:t];
+        });
+    }
+    if (out.count == 0) return @"(无短文本)";
+    return [out componentsJoinedByString:@"|"];
+}
+
 static void Tick(void) {
     EnsureHUD();
     NSArray<UIWindow *> *roots = AppWindows();
     if (roots.count == 0) return;
     gScans++;
 
-    NSArray<UIControl *> *btns = CollectButtons(roots);
+    NSArray<UIView *> *btns = CollectButtons(roots);
     gBtnCount = btns.count;
     gShunluCount = 0;
+    NSUInteger parsed = 0;
 
-    UIControl *bestBtn = nil;
+    UIView *bestBtn = nil;
     OrderInfo *best = nil;
     double bestScore = -1;
 
-    for (UIControl *b in btns) {
+    for (UIView *b in btns) {
         OrderInfo *o = ParseOrder(CardTexts(b));
-        if (!o || !Passes(o)) continue;
+        if (!o) continue;
+        parsed++;
+        if (!Passes(o)) continue;
         if (IsShunlu(o)) gShunluCount++;
         if (OnlyShunlu() && !IsShunlu(o)) continue;
         double s = ScoreOf(o);
@@ -556,9 +590,11 @@ static void Tick(void) {
         gLastLine = [NSString stringWithFormat:@"候选%@ ¥%.1f %.1f/%.1fkm 分%.2f",
                      IsShunlu(best) ? @"[顺路]" : @"",
                      best.price, best.pickup / 1000.0, best.drop / 1000.0, bestScore];
+    } else if (btns.count == 0) {
+        gLastLine = [NSString stringWithFormat:@"0钮: %@", SampleTitles(roots)];
     } else {
-        gLastLine = [NSString stringWithFormat:@"%lu 个抢单钮，无合格单",
-                     (unsigned long)btns.count];
+        gLastLine = [NSString stringWithFormat:@"钮%lu 解析%lu 合格0",
+                     (unsigned long)btns.count, (unsigned long)parsed];
     }
 
     if (!AutoGrabOn()) {
@@ -593,7 +629,7 @@ static void Tick(void) {
     UpdateHUD();
     SnatchLog(@"抢单 score=%.2f price=%.1f pick=%d drop=%d",
               bestScore, best.price, best.pickup, best.drop);
-    [bestBtn sendActionsForControlEvents:UIControlEventTouchUpInside];
+    TapTarget(bestBtn);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -629,7 +665,7 @@ static void EleSnatchInit(void) {
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v1.3");
+                        SnatchLog(@"已启动 v1.4");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
