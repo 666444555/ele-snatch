@@ -1,7 +1,7 @@
-// EleSnatch v1.5 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v1.6 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
 // v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
-//       刷新仅在检测到抢单按钮时、且页面有 UIRefreshControl 时做，2.5s 节流。
+// v1.6: 空列表也点「刷新订单」；补 attributedTitle；HUD 加合格计数。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -61,6 +61,8 @@ static NSString *TextOf(UIView *v) {
         if (t.length) return t;
         t = [(UIButton *)v currentTitle];
         if (t.length) return t;
+        NSAttributedString *at = [(UIButton *)v attributedTitleForState:UIControlStateNormal];
+        if (at.length) return at.string;
     }
     @try {
         id t = [v valueForKey:@"text"];
@@ -90,8 +92,10 @@ static UIButton *gToggleBtn;
 static UIButton *gShunluBtn;
 static NSUInteger gScans, gBtnCount, gGrabCount;
 static NSUInteger gShunluCount;
+static NSUInteger gPassCount;
 static NSString *gLastLine = @"等待页面…";
 static NSTimeInterval gLastRefresh;
+static NSTimeInterval gLastRefreshLog;
 static BOOL gIntroDone;
 
 static BOOL AutoGrabOn(void);
@@ -192,9 +196,10 @@ static void SetPanelExpanded(BOOL expanded) {
 static void UpdateHUD(void) {
     BOOL on = AutoGrabOn();
     if (gStatusLabel) {
-        gStatusLabel.text = [NSString stringWithFormat:@"扫 %lu | 钮 %lu | 顺路 %lu | 已点 %lu\n%@",
+        gStatusLabel.text = [NSString stringWithFormat:@"扫 %lu | 钮 %lu | 合格 %lu | 顺路 %lu | 已点 %lu\n%@",
                              (unsigned long)gScans, (unsigned long)gBtnCount,
-                             (unsigned long)gShunluCount, (unsigned long)gGrabCount, gLastLine];
+                             (unsigned long)gPassCount, (unsigned long)gShunluCount,
+                             (unsigned long)gGrabCount, gLastLine];
     }
     if (gToggleBtn) {
         [gToggleBtn setTitle:(on ? @"自动抢：开（点我暂停）" : @"自动抢：关（点我开启）")
@@ -320,7 +325,7 @@ static void ShowBanner(void) {
     l.textColor = [UIColor whiteColor];
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
     l.textAlignment = NSTextAlignmentCenter;
-    l.text = @"EleSnatch v1.5 已加载 · 正在扫描";
+    l.text = @"EleSnatch v1.6 已加载 · 正在扫描";
     [host addSubview:l];
     [host bringSubviewToFront:l];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
@@ -384,7 +389,8 @@ static NSArray<UIWindow *> *AppWindows(void) {
 
 static BOOL IsGrabText(NSString *t) {
     if (!t.length || t.length > 6) return NO;
-    if ([t containsString:@"抢单中"]) return NO;
+    if ([t containsString:@"抢单中"] || [t containsString:@"待抢单"] ||
+        [t containsString:@"抢单大厅"]) return NO;
     if ([t containsString:@"抢"]) return YES;
     if ([t containsString:@"接单"] &&
         ![t containsString:@"已"] && ![t containsString:@"待"] &&
@@ -534,10 +540,54 @@ static BOOL CanGrab(NSTimeInterval now) {
     return YES;
 }
 
+static BOOL PressRefreshControl(NSArray<UIWindow *> *roots) {
+    NSArray<NSString *> *names = @[@"刷新订单", @"刷新列表", @"刷新"];
+    __block UIView *textView = nil;
+    for (UIWindow *root in roots) {
+        WalkSkip(root, gPanel, ^(UIView *v) {
+            if (textView) return;
+            NSString *t = TextOf(v);
+            if (t.length && [names containsObject:t]) textView = v;
+        });
+        if (textView) break;
+    }
+    if (!textView) return NO;
+    UIView *p = textView;
+    for (int i = 0; i < 6 && p; i++, p = p.superview) {
+        if ([p isKindOfClass:[UIControl class]]) {
+            [(UIControl *)p sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return YES;
+        }
+    }
+    return [textView accessibilityActivate];
+}
+
+static BOOL OnOrderHall(NSArray<UIWindow *> *roots) {
+    __block BOOL hit = NO;
+    for (UIWindow *root in roots) {
+        WalkSkip(root, gPanel, ^(UIView *v) {
+            if (hit) return;
+            NSString *t = TextOf(v);
+            if ([t isEqualToString:@"刷新订单"] || [t isEqualToString:@"待抢单"] ||
+                [t isEqualToString:@"待取货"] || [t isEqualToString:@"待送达"]) hit = YES;
+        });
+        if (hit) break;
+    }
+    return hit;
+}
+
 static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
     if (!listPage) return;
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     if (now - gLastRefresh < 3.0) return;
+    if (PressRefreshControl(roots)) {
+        gLastRefresh = now;
+        if (now - gLastRefreshLog > 15.0) {
+            gLastRefreshLog = now;
+            SnatchLog(@"点刷新订单");
+        }
+        return;
+    }
     __block UIRefreshControl *rc = nil;
     __block UIScrollView *sv = nil;
     for (UIWindow *root in roots) {
@@ -629,6 +679,7 @@ static void Tick(void) {
     NSArray<UIView *> *btns = CollectButtons(roots);
     gBtnCount = btns.count;
     gShunluCount = 0;
+    gPassCount = 0;
     NSUInteger parsed = 0;
 
     UIView *bestBtn = nil;
@@ -640,6 +691,7 @@ static void Tick(void) {
         if (!o) continue;
         parsed++;
         if (!Passes(o)) continue;
+        gPassCount++;
         if (IsShunlu(o)) gShunluCount++;
         if (OnlyShunlu() && !IsShunlu(o)) continue;
         double s = ScoreOf(o);
@@ -655,8 +707,9 @@ static void Tick(void) {
                      IsShunlu(best) ? @"[顺路]" : @"",
                      best.price, best.pickup / 1000.0, best.drop / 1000.0, bestScore];
     } else {
-        gLastLine = [NSString stringWithFormat:@"钮%lu 解析%lu · %@",
-                     (unsigned long)btns.count, (unsigned long)parsed, SampleTitles(roots)];
+        gLastLine = [NSString stringWithFormat:@"钮%lu 解析%lu 合格%lu · %@",
+                     (unsigned long)btns.count, (unsigned long)parsed,
+                     (unsigned long)gPassCount, SampleTitles(roots)];
     }
 
     if (!AutoGrabOn()) {
@@ -666,7 +719,7 @@ static void Tick(void) {
 
     if (!best) {
         UpdateHUD();
-        MaybeRefresh(roots, btns.count > 0);
+        MaybeRefresh(roots, OnOrderHall(roots) || btns.count > 0);
         return;
     }
 
@@ -727,7 +780,7 @@ static void EleSnatchInit(void) {
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v1.5");
+                        SnatchLog(@"已启动 v1.6");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
