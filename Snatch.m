@@ -1,4 +1,4 @@
-// EleSnatch v1.4 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v1.5 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
 // v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
 //       刷新仅在检测到抢单按钮时、且页面有 UIRefreshControl 时做，2.5s 节流。
@@ -13,8 +13,8 @@
 static const double kRefreshSec = 0.6;
 static const int kJitterMs = 250;
 static const double kMinPrice = 4.0;
-static const int kMaxPickupM = 4000;
-static const int kMaxDropM = 5000;
+static const int kMaxPickupM = 2000;
+static const int kMaxDropM = 4000;
 static NSString *const kPrefDir = @"";
 static const BOOL kAutoGrabDefault = YES;
 static const int kMaxGrabPerMin = 6;
@@ -92,6 +92,7 @@ static NSUInteger gScans, gBtnCount, gGrabCount;
 static NSUInteger gShunluCount;
 static NSString *gLastLine = @"等待页面…";
 static NSTimeInterval gLastRefresh;
+static BOOL gIntroDone;
 
 static BOOL AutoGrabOn(void);
 static void SetAutoGrab(BOOL on);
@@ -278,6 +279,17 @@ static void BuildPanel(void) {
 }
 
 static UIWindow *HostWindow(void) {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.isKeyWindow && !w.hidden && w.alpha > 0.01) return w;
+    }
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (ws.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *w in ws.windows) {
+            if (!w.hidden && w.alpha > 0.01) return w;
+        }
+    }
     NSMutableArray<UIWindow *> *all = [NSMutableArray array];
     for (UIWindow *w in UIApplication.sharedApplication.windows) [all addObject:w];
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
@@ -296,6 +308,29 @@ static UIWindow *HostWindow(void) {
         if (a > bestArea) { bestArea = a; best = w; }
     }
     return best;
+}
+
+static void ShowBanner(void) {
+    UIWindow *host = HostWindow();
+    if (!host) return;
+    CGFloat top = 0;
+    if (@available(iOS 11.0, *)) top = host.safeAreaInsets.top;
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(0, top, host.bounds.size.width, 34)];
+    l.backgroundColor = [UIColor colorWithRed:0.95 green:0.45 blue:0.10 alpha:0.95];
+    l.textColor = [UIColor whiteColor];
+    l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+    l.textAlignment = NSTextAlignmentCenter;
+    l.text = @"EleSnatch v1.5 已加载 · 正在扫描";
+    [host addSubview:l];
+    [host bringSubviewToFront:l];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.3 animations:^{
+            l.alpha = 0;
+        } completion:^(BOOL finished) {
+            [l removeFromSuperview];
+        }];
+    });
 }
 
 static void EnsureHUD(void) {
@@ -317,6 +352,15 @@ static void EnsureHUD(void) {
         gPanel.center = CGPointMake(px, py);
     }
     [host bringSubviewToFront:gPanel];
+    if (!gIntroDone) {
+        gIntroDone = YES;
+        ShowBanner();
+        SetPanelExpanded(YES);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            SetPanelExpanded(NO);
+        });
+    }
     UpdateHUD();
 }
 
@@ -342,6 +386,9 @@ static BOOL IsGrabText(NSString *t) {
     if (!t.length || t.length > 6) return NO;
     if ([t containsString:@"抢单中"]) return NO;
     if ([t containsString:@"抢"]) return YES;
+    if ([t containsString:@"接单"] &&
+        ![t containsString:@"已"] && ![t containsString:@"待"] &&
+        ![t containsString:@"完成"] && ![t containsString:@"取消"]) return YES;
     return NO;
 }
 
@@ -487,19 +534,34 @@ static BOOL CanGrab(NSTimeInterval now) {
     return YES;
 }
 
-static void MaybeRefresh(NSArray<UIWindow *> *roots) {
+static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
+    if (!listPage) return;
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-    if (now - gLastRefresh < 2.5) return;
+    if (now - gLastRefresh < 3.0) return;
     __block UIRefreshControl *rc = nil;
+    __block UIScrollView *sv = nil;
     for (UIWindow *root in roots) {
         WalkSkip(root, gPanel, ^(UIView *v) {
             if (!rc && [v isKindOfClass:[UIRefreshControl class]]) rc = (UIRefreshControl *)v;
+            if (!sv && [v isKindOfClass:[UITableView class]]) sv = (UIScrollView *)v;
+            if (!sv && [v isKindOfClass:[UICollectionView class]]) sv = (UIScrollView *)v;
         });
     }
-    if (!rc) return;
-    gLastRefresh = now;
-    [rc beginRefreshing];
-    [rc sendActionsForControlEvents:UIControlEventValueChanged];
+    if (rc) {
+        gLastRefresh = now;
+        [rc beginRefreshing];
+        [rc sendActionsForControlEvents:UIControlEventValueChanged];
+        return;
+    }
+    if (sv) {
+        gLastRefresh = now;
+        CGPoint orig = sv.contentOffset;
+        [sv setContentOffset:CGPointMake(orig.x, orig.y - 70) animated:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [sv setContentOffset:orig animated:YES];
+        });
+    }
 }
 
 static BOOL ConfirmDialog(NSArray<UIWindow *> *roots) {
@@ -545,7 +607,7 @@ static NSString *SampleTitles(NSArray<UIWindow *> *roots) {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     for (UIWindow *root in roots) {
         WalkSkip(root, gPanel, ^(UIView *v) {
-            if (out.count >= 8) return;
+            if (out.count >= 5) return;
             NSString *t = TextOf(v);
             if (!t.length || t.length > 6) return;
             if ([out containsObject:t]) return;
@@ -553,7 +615,9 @@ static NSString *SampleTitles(NSArray<UIWindow *> *roots) {
         });
     }
     if (out.count == 0) return @"(无短文本)";
-    return [out componentsJoinedByString:@"|"];
+    NSString *s = [out componentsJoinedByString:@"|"];
+    if (s.length > 40) s = [s substringToIndex:40];
+    return s;
 }
 
 static void Tick(void) {
@@ -590,11 +654,9 @@ static void Tick(void) {
         gLastLine = [NSString stringWithFormat:@"候选%@ ¥%.1f %.1f/%.1fkm 分%.2f",
                      IsShunlu(best) ? @"[顺路]" : @"",
                      best.price, best.pickup / 1000.0, best.drop / 1000.0, bestScore];
-    } else if (btns.count == 0) {
-        gLastLine = [NSString stringWithFormat:@"0钮: %@", SampleTitles(roots)];
     } else {
-        gLastLine = [NSString stringWithFormat:@"钮%lu 解析%lu 合格0",
-                     (unsigned long)btns.count, (unsigned long)parsed];
+        gLastLine = [NSString stringWithFormat:@"钮%lu 解析%lu · %@",
+                     (unsigned long)btns.count, (unsigned long)parsed, SampleTitles(roots)];
     }
 
     if (!AutoGrabOn()) {
@@ -604,7 +666,7 @@ static void Tick(void) {
 
     if (!best) {
         UpdateHUD();
-        if (btns.count > 0) MaybeRefresh(roots);
+        MaybeRefresh(roots, btns.count > 0);
         return;
     }
 
@@ -612,7 +674,7 @@ static void Tick(void) {
     NSNumber *last = gRecent[best.raw];
     if (last && now - last.doubleValue < 90) {
         UpdateHUD();
-        MaybeRefresh(roots);
+        MaybeRefresh(roots, YES);
         return;
     }
     if (!CanGrab(now)) {
@@ -665,7 +727,7 @@ static void EleSnatchInit(void) {
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v1.4");
+                        SnatchLog(@"已启动 v1.5");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
