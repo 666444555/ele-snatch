@@ -1,13 +1,16 @@
-// EleSnatch v1.8 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v1.9 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
 // v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
 // v1.6: 空列表也点「刷新订单」；补 attributedTitle；HUD 加合格计数。
 // v1.7: 刷新只认「刷新订单/刷新列表」并取最靠下的可见控件；兜底先回顶再下拉；日志带控件类与 y。
 // v1.8: HUD 直接显示刷新结果；文字找不到时按结构点底部最大 UIControl。
+// v1.9: 自绘按钮走手势 target/action 或无障碍元素激活；HUD 显示用的哪条路。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 #import <math.h>
 #import <stdlib.h>
 #import <stdarg.h>
@@ -158,6 +161,8 @@ static void SetAutoGrab(BOOL on) {
 }
 
 static BOOL OnlyShunlu(void) {
+    // v1.9: kPrefDir 为空时，「只看顺路」会把所有真单滤掉（卡片里没有“顺路”二字），直接视为关。
+    if (kPrefDir.length == 0) return NO;
     NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"snatch.onlyShunlu"];
     return v ? v.boolValue : NO;
 }
@@ -166,6 +171,15 @@ static void SetOnlyShunlu(BOOL on) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setBool:on forKey:@"snatch.onlyShunlu"];
     [d synchronize];
+}
+
+static void MigrateV19(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if ([d boolForKey:@"snatch.v19"]) return;
+    [d setBool:NO forKey:@"snatch.onlyShunlu"];
+    [d setBool:YES forKey:@"snatch.v19"];
+    [d synchronize];
+    SnatchLog(@"v1.9 迁移: 只看顺路重置为关");
 }
 
 static void SavePanelPos(void) {
@@ -328,7 +342,7 @@ static void ShowBanner(void) {
     l.textColor = [UIColor whiteColor];
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
     l.textAlignment = NSTextAlignmentCenter;
-    l.text = @"EleSnatch v1.8 已加载 · 正在扫描";
+    l.text = @"EleSnatch v1.9 已加载 · 正在扫描";
     [host addSubview:l];
     [host bringSubviewToFront:l];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
@@ -543,15 +557,145 @@ static BOOL CanGrab(NSTimeInterval now) {
     return YES;
 }
 
+static NSString *ClassChain(UIView *v, int maxUp) {
+    NSMutableArray<NSString *> *a = [NSMutableArray array];
+    for (int i = 0; i < maxUp && v; i++, v = v.superview) {
+        [a addObject:NSStringFromClass([v class])];
+    }
+    return [a componentsJoinedByString:@">"];
+}
+
+static id GestureTargetOf(id t) {
+    Ivar iv = class_getInstanceVariable([t class], "_target");
+    if (iv) {
+        id v = object_getIvar(t, iv);
+        if (v) return v;
+    }
+    @try { return [t valueForKey:@"_target"]; } @catch (NSException *e) { }
+    return nil;
+}
+
+static SEL GestureActionOf(id t) {
+    Ivar iv = class_getInstanceVariable([t class], "_action");
+    if (iv) {
+        SEL sel = *(SEL *)((char *)(__bridge void *)t + ivar_getOffset(iv));
+        if (sel) return sel;
+    }
+    @try {
+        id v = [t valueForKey:@"_action"];
+        if ([v isKindOfClass:[NSString class]]) return NSSelectorFromString((NSString *)v);
+        if ([v isKindOfClass:[NSValue class]]) return (SEL)[(NSValue *)v pointerValue];
+    } @catch (NSException *e) { }
+    return NULL;
+}
+
+static BOOL FireTapGesture(UIView *v) {
+    UIView *n = v;
+    for (int i = 0; i < 8 && n; i++, n = n.superview) {
+        for (UIGestureRecognizer *g in n.gestureRecognizers) {
+            if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
+            if (!g.enabled) continue;
+            NSArray *targets = nil;
+            @try { targets = [g valueForKey:@"_targets"]; } @catch (NSException *e) { }
+            for (id t in targets) {
+                id target = GestureTargetOf(t);
+                SEL sel = GestureActionOf(t);
+                if (!target || !sel || ![target respondsToSelector:sel]) continue;
+                @try {
+                    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, g);
+                    SnatchLog(@"手势点击 %@ - %@ (host %@)",
+                              NSStringFromClass([target class]),
+                              NSStringFromSelector(sel),
+                              NSStringFromClass([n class]));
+                    return YES;
+                } @catch (NSException *e) {
+                    SnatchLog(@"手势异常 %@", e);
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+// 底部「刷新订单」是自绘控件：按坐标 hitTest 拿真实视图，再沿祖先找控件 / 手势 / 无障碍。
+static BOOL ProbeBottomTap(NSArray<UIWindow *> *roots, NSString **info) {
+    for (UIWindow *root in roots) {
+        CGSize s = root.bounds.size;
+        if (s.width < 200 || s.height < 400) continue;
+        CGFloat xs[2] = { s.width * 0.55, s.width * 0.70 };
+        for (int xi = 0; xi < 2; xi++) {
+            for (CGFloat dy = 80; dy <= 200; dy += 20) {
+                CGPoint pt = CGPointMake(xs[xi], s.height - dy);
+                UIView *hit = [root hitTest:pt withEvent:nil];
+                if (!hit || hit == root || hit == gPanel) continue;
+                if ([hit isDescendantOfView:gPanel]) continue;
+                UIView *p = hit;
+                for (int i = 0; i < 7 && p; i++, p = p.superview) {
+                    if ([p isKindOfClass:[UIControl class]]) {
+                        UIControl *c = (UIControl *)p;
+                        *info = [NSString stringWithFormat:@"控件 %@ y=%.0f",
+                                 NSStringFromClass([hit class]), s.height - dy];
+                        [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        SnatchLog(@"底部控件 %@ y=%.0f", NSStringFromClass([p class]), s.height - dy);
+                        return YES;
+                    }
+                }
+                if (FireTapGesture(hit)) {
+                    *info = [NSString stringWithFormat:@"手势 %@ y=%.0f",
+                             NSStringFromClass([hit class]), s.height - dy];
+                    return YES;
+                }
+                if ([hit accessibilityActivate]) {
+                    *info = [NSString stringWithFormat:@"ax %@ y=%.0f",
+                             NSStringFromClass([hit class]), s.height - dy];
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+static NSString *BottomHitClass(NSArray<UIWindow *> *roots) {
+    for (UIWindow *root in roots) {
+        CGSize s = root.bounds.size;
+        if (s.width < 200 || s.height < 400) continue;
+        UIView *hit = [root hitTest:CGPointMake(s.width * 0.6, s.height - 115) withEvent:nil];
+        if (hit && hit != root && hit != gPanel && ![hit isDescendantOfView:gPanel]) {
+            return ClassChain(hit, 4);
+        }
+    }
+    return @"nil";
+}
+
+static BOOL WebViewRefresh(NSArray<UIWindow *> *roots) {
+    __block id wv = nil;
+    for (UIWindow *root in roots) {
+        WalkSkip(root, gPanel, ^(UIView *v) {
+            if (!wv && [NSStringFromClass([v class]) containsString:@"WKWebView"]) wv = v;
+        });
+        if (wv) break;
+    }
+    if (!wv) return NO;
+    SEL sel = NSSelectorFromString(@"evaluateJavaScript:completionHandler:");
+    if (![wv respondsToSelector:sel]) return NO;
+    NSString *js = @"(function(){var a=document.querySelectorAll('*');for(var i=0;i<a.length;i++){var e=a[i];var t=(e.innerText||'').trim();if(t==='刷新订单'||t==='刷新列表'){e.click();return 'clicked';}}return 'none';})()";
+    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(wv, sel, js,
+        ^(id r, NSError *e) {
+            SnatchLog(@"webview 刷新: %@ %@", r, e.localizedDescription);
+        });
+    return YES;
+}
+
 static BOOL PressRefreshControl(NSArray<UIWindow *> *roots) {
-    NSArray<NSString *> *names = @[@"刷新订单", @"刷新列表"];
     __block UIView *best = nil;
     __block CGFloat bestY = -1;
     for (UIWindow *root in roots) {
         WalkSkip(root, gPanel, ^(UIView *v) {
             if (v.hidden || v.alpha < 0.01) return;
             NSString *t = TextOf(v);
-            if (!t.length || ![names containsObject:t]) return;
+            if (!t.length || t.length > 8) return;
+            if (![t containsString:@"刷新"]) return;
             CGRect r = [v convertRect:v.bounds toView:root];
             if (r.size.width <= 1 || r.size.height <= 1) return;
             if (r.origin.y + r.size.height < 0 ||
@@ -564,26 +708,30 @@ static BOOL PressRefreshControl(NSArray<UIWindow *> *roots) {
         });
     }
     if (!best) {
-        gRefreshInfo = @"刷:未找到";
+        gRefreshInfo = @"刷:无文字";
         return NO;
     }
     NSTimeInterval t = [NSDate date].timeIntervalSince1970;
     BOOL verbose = (t - gLastRefreshLog > 15.0);
     if (verbose) gLastRefreshLog = t;
     UIView *p = best;
-    for (int i = 0; i < 6 && p; i++, p = p.superview) {
+    for (int i = 0; i < 7 && p; i++, p = p.superview) {
         if ([p isKindOfClass:[UIControl class]]) {
             UIControl *c = (UIControl *)p;
-            gRefreshInfo = [NSString stringWithFormat:@"刷:%@ y=%.0f %@",
-                            NSStringFromClass([best class]), bestY, c.enabled ? @"ok" : @"disabled"];
+            gRefreshInfo = [NSString stringWithFormat:@"刷:文字%@ y=%.0f",
+                            NSStringFromClass([best class]), bestY];
             [c sendActionsForControlEvents:UIControlEventTouchUpInside];
-            if (verbose) SnatchLog(@"点刷新 [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
+            if (verbose) SnatchLog(@"点刷新(文字) %@ y=%.0f", NSStringFromClass([p class]), bestY);
             return YES;
         }
     }
+    if (FireTapGesture(best)) {
+        gRefreshInfo = [NSString stringWithFormat:@"刷:文字手势 y=%.0f", bestY];
+        if (verbose) SnatchLog(@"点刷新(文字手势) [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
+        return YES;
+    }
     if ([best accessibilityActivate]) {
-        gRefreshInfo = [NSString stringWithFormat:@"刷:%@ y=%.0f ax",
-                        NSStringFromClass([best class]), bestY];
+        gRefreshInfo = [NSString stringWithFormat:@"刷:文字ax y=%.0f", bestY];
         if (verbose) SnatchLog(@"点刷新(ax) [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
         return YES;
     }
@@ -591,37 +739,6 @@ static BOOL PressRefreshControl(NSArray<UIWindow *> *roots) {
                     NSStringFromClass([best class]), bestY];
     if (verbose) SnatchLog(@"刷新控件点不动 [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
     return NO;
-}
-
-static BOOL PressBottomControl(NSArray<UIWindow *> *roots) {
-    __block UIControl *best = nil;
-    __block CGFloat bestArea = 0;
-    __block CGFloat bestY = 0;
-    for (UIWindow *root in roots) {
-        CGFloat h = root.bounds.size.height;
-        WalkSkip(root, gPanel, ^(UIView *v) {
-            if (![v isKindOfClass:[UIControl class]]) return;
-            if (v.hidden || v.alpha < 0.01) return;
-            CGRect r = [v convertRect:v.bounds toView:root];
-            if (r.size.width < 80 || r.size.height < 24) return;
-            CGFloat cy = r.origin.y + r.size.height / 2.0;
-            if (cy < h * 0.72) return;
-            CGFloat area = r.size.width * r.size.height;
-            if (area > bestArea) {
-                bestArea = area;
-                best = (UIControl *)v;
-                bestY = cy;
-            }
-        });
-    }
-    if (!best) {
-        gRefreshInfo = @"刷:结构无";
-        return NO;
-    }
-    gRefreshInfo = [NSString stringWithFormat:@"结构:%@ y=%.0f %@",
-                    NSStringFromClass([best class]), bestY, best.enabled ? @"ok" : @"disabled"];
-    [best sendActionsForControlEvents:UIControlEventTouchUpInside];
-    return YES;
 }
 
 static BOOL OnOrderHall(NSArray<UIWindow *> *roots) {
@@ -641,12 +758,19 @@ static BOOL OnOrderHall(NSArray<UIWindow *> *roots) {
 static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
     if (!listPage) return;
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-    if (now - gLastRefresh < 3.0) return;
+    if (now - gLastRefresh < 2.0) return;
     if (PressRefreshControl(roots)) {
         gLastRefresh = now;
         return;
     }
-    if (PressBottomControl(roots)) {
+    NSString *info = nil;
+    if (ProbeBottomTap(roots, &info)) {
+        gRefreshInfo = [NSString stringWithFormat:@"刷:%@", info ?: @"hit"];
+        gLastRefresh = now;
+        return;
+    }
+    if (WebViewRefresh(roots)) {
+        gRefreshInfo = @"刷:web";
         gLastRefresh = now;
         return;
     }
@@ -661,13 +785,14 @@ static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
     }
     if (rc) {
         gLastRefresh = now;
+        gRefreshInfo = @"刷:refreshControl";
         [rc beginRefreshing];
         [rc sendActionsForControlEvents:UIControlEventValueChanged];
         return;
     }
     if (sv) {
         gLastRefresh = now;
-        gRefreshInfo = @"刷:下拉";
+        gRefreshInfo = [NSString stringWithFormat:@"刷:下拉 hit=%@", BottomHitClass(roots)];
         if (sv.contentOffset.y > 1.0) {
             [sv setContentOffset:CGPointMake(sv.contentOffset.x, 0) animated:YES];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
@@ -687,7 +812,9 @@ static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
                 [sv setContentOffset:orig animated:YES];
             });
         }
+        return;
     }
+    gRefreshInfo = [NSString stringWithFormat:@"刷:无列表 hit=%@", BottomHitClass(roots)];
 }
 
 static BOOL ConfirmDialog(NSArray<UIWindow *> *roots) {
@@ -855,11 +982,12 @@ static void EleSnatchInit(void) {
             @try {
                 gRecent = [NSMutableDictionary dictionary];
                 gStamps = [NSMutableArray array];
+                MigrateV19();
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v1.8");
+                        SnatchLog(@"已启动 v1.9");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
