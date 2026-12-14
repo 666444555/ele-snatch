@@ -1,6 +1,7 @@
-// EleSnatch v1.1 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v1.3 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
-// v1.1: 悬浮控制面板（开关/扫描计数/最近动作）、label-in-button 识别、多窗口遍历。
+// v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
+//       刷新仅在检测到抢单按钮时、且页面有 UIRefreshControl 时做，2.5s 节流。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -17,7 +18,6 @@ static const int kMaxDropM = 6000;
 static NSString *const kPrefDir = @"";
 static const BOOL kAutoGrabDefault = YES;
 static const int kMaxGrabPerMin = 6;
-static const NSUInteger kHUDTag = 0xE1E57;
 
 @interface OrderInfo : NSObject
 @property (nonatomic, copy) NSString *raw;
@@ -48,6 +48,13 @@ static void Walk(UIView *v, void (^cb)(UIView *)) {
     for (UIView *sub in v.subviews) Walk(sub, cb);
 }
 
+static void WalkSkip(UIView *v, UIView *skip, void (^cb)(UIView *)) {
+    if (!v) return;
+    if (v == skip) return;
+    cb(v);
+    for (UIView *sub in v.subviews) WalkSkip(sub, skip, cb);
+}
+
 static NSString *TextOf(UIView *v) {
     if ([v isKindOfClass:[UILabel class]]) {
         return ((UILabel *)v).text ?: @"";
@@ -67,21 +74,26 @@ static NSString *TextOf(UIView *v) {
     return @"";
 }
 
-// ---------- 悬浮控制面板 ----------
+// ---------- 悬浮面板（App 窗口子视图 + 折叠气泡） ----------
 
-static UIWindow *gHUD;
+static UIView *gPanel;
+static UIView *gExpandedBox;
+static UIButton *gPillBtn;
 static UILabel *gStatusLabel;
 static UIButton *gToggleBtn;
 static UIButton *gShunluBtn;
 static NSUInteger gScans, gBtnCount, gGrabCount;
 static NSUInteger gShunluCount;
 static NSString *gLastLine = @"等待页面…";
+static NSTimeInterval gLastRefresh;
 
 static BOOL AutoGrabOn(void);
 static void SetAutoGrab(BOOL on);
 static BOOL OnlyShunlu(void);
 static void SetOnlyShunlu(BOOL on);
 static void UpdateHUD(void);
+static void SavePanelPos(void);
+static void SetPanelExpanded(BOOL expanded);
 
 @interface SnatchHUD : NSObject
 @end
@@ -95,11 +107,26 @@ static void UpdateHUD(void);
     SetOnlyShunlu(!OnlyShunlu());
     UpdateHUD();
 }
+- (void)expand:(id)sender {
+    SetPanelExpanded(YES);
+}
+- (void)collapse:(id)sender {
+    SetPanelExpanded(NO);
+}
 - (void)pan:(UIPanGestureRecognizer *)g {
-    if (!gHUD) return;
-    CGPoint t = [g translationInView:gHUD];
-    gHUD.center = CGPointMake(gHUD.center.x + t.x, gHUD.center.y + t.y);
-    [g setTranslation:CGPointMake(0, 0) inView:gHUD];
+    if (!gPanel) return;
+    UIView *host = gPanel.superview;
+    CGPoint t = [g translationInView:host];
+    CGPoint c = CGPointMake(gPanel.center.x + t.x, gPanel.center.y + t.y);
+    if (host) {
+        CGFloat hw = gPanel.bounds.size.width / 2.0;
+        CGFloat hh = gPanel.bounds.size.height / 2.0;
+        c.x = MAX(hw + 2, MIN(c.x, host.bounds.size.width - hw - 2));
+        c.y = MAX(hh + 40, MIN(c.y, host.bounds.size.height - hh - 8));
+    }
+    gPanel.center = c;
+    [g setTranslation:CGPointMake(0, 0) inView:host];
+    if (g.state == UIGestureRecognizerStateEnded) SavePanelPos();
 }
 @end
 
@@ -127,79 +154,163 @@ static void SetOnlyShunlu(BOOL on) {
     [d synchronize];
 }
 
-static void UpdateHUD(void) {
-    if (!gStatusLabel) return;
-    BOOL on = AutoGrabOn();
-    gStatusLabel.text = [NSString stringWithFormat:@"扫 %lu | 钮 %lu | 顺路 %lu | 已点 %lu\n%@",
-                         (unsigned long)gScans, (unsigned long)gBtnCount,
-                         (unsigned long)gShunluCount, (unsigned long)gGrabCount, gLastLine];
-    [gToggleBtn setTitle:(on ? @"自动抢：开（点我暂停）" : @"自动抢：关（点我开启）")
-                forState:UIControlStateNormal];
-    gToggleBtn.backgroundColor = on ? [UIColor colorWithRed:0.78 green:0.16 blue:0.16 alpha:0.9]
-                                    : [UIColor colorWithWhite:1.0 alpha:0.16];
-    BOOL only = OnlyShunlu();
-    [gShunluBtn setTitle:(only ? @"只看顺路：开（点我关）" : @"只看顺路：关（点我开）")
-                forState:UIControlStateNormal];
-    gShunluBtn.backgroundColor = only ? [UIColor colorWithRed:0.16 green:0.42 blue:0.78 alpha:0.9]
-                                      : [UIColor colorWithWhite:1.0 alpha:0.16];
+static void SavePanelPos(void) {
+    if (!gPanel) return;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setDouble:gPanel.center.x forKey:@"snatch.px"];
+    [d setDouble:gPanel.center.y forKey:@"snatch.py"];
+    [d synchronize];
 }
 
-static void EnsureHUD(void) {
-    if (gHUD) return;
-    UIWindowScene *scene = nil;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)s; break; }
+static void SetPanelExpanded(BOOL expanded) {
+    if (!gPanel) return;
+    CGFloat w = expanded ? 220.0 : 46.0;
+    CGFloat h = expanded ? 118.0 : 46.0;
+    CGRect f = gPanel.frame;
+    f.size = CGSizeMake(w, h);
+    if (gPanel.superview) {
+        CGFloat maxX = gPanel.superview.bounds.size.width - w - 4;
+        if (f.origin.x > maxX) f.origin.x = MAX(4, maxX);
+        CGFloat maxY = gPanel.superview.bounds.size.height - h - 8;
+        if (f.origin.y > maxY) f.origin.y = MAX(44, maxY);
     }
-    if (!scene) return;
+    gExpandedBox.hidden = !expanded;
+    gPillBtn.hidden = expanded;
+    [UIView animateWithDuration:0.15 animations:^{
+        gPanel.frame = f;
+    }];
+    SavePanelPos();
+}
 
-    UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
-    w.tag = kHUDTag;
-    w.frame = CGRectMake(10, 64, 238, 130);
-    w.windowLevel = UIWindowLevelAlert + 1;
-    w.backgroundColor = [UIColor clearColor];
+static void UpdateHUD(void) {
+    BOOL on = AutoGrabOn();
+    if (gStatusLabel) {
+        gStatusLabel.text = [NSString stringWithFormat:@"扫 %lu | 钮 %lu | 顺路 %lu | 已点 %lu\n%@",
+                             (unsigned long)gScans, (unsigned long)gBtnCount,
+                             (unsigned long)gShunluCount, (unsigned long)gGrabCount, gLastLine];
+    }
+    if (gToggleBtn) {
+        [gToggleBtn setTitle:(on ? @"自动抢：开（点我暂停）" : @"自动抢：关（点我开启）")
+                    forState:UIControlStateNormal];
+        gToggleBtn.backgroundColor = on ? [UIColor colorWithRed:0.78 green:0.16 blue:0.16 alpha:0.9]
+                                        : [UIColor colorWithWhite:1.0 alpha:0.16];
+    }
+    if (gShunluBtn) {
+        BOOL only = OnlyShunlu();
+        [gShunluBtn setTitle:(only ? @"只看顺路：开（点我关）" : @"只看顺路：关（点我开）")
+                    forState:UIControlStateNormal];
+        gShunluBtn.backgroundColor = only ? [UIColor colorWithRed:0.16 green:0.42 blue:0.78 alpha:0.9]
+                                          : [UIColor colorWithWhite:1.0 alpha:0.16];
+    }
+    if (gPillBtn) {
+        gPillBtn.backgroundColor = on ? [UIColor colorWithRed:0.78 green:0.16 blue:0.16 alpha:0.95]
+                                      : [UIColor colorWithWhite:0.25 alpha:0.9];
+    }
+}
 
-    UIViewController *vc = [UIViewController new];
-    vc.view.backgroundColor = [UIColor clearColor];
-    w.rootViewController = vc;
+static void BuildPanel(void) {
+    gPanel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 46, 46)];
+    gPanel.backgroundColor = [UIColor clearColor];
 
-    UIView *box = [[UIView alloc] initWithFrame:w.bounds];
-    box.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    box.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.58];
-    box.layer.cornerRadius = 10;
-    box.layer.masksToBounds = YES;
-    [vc.view addSubview:box];
+    gExpandedBox = [[UIView alloc] initWithFrame:gPanel.bounds];
+    gExpandedBox.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    gExpandedBox.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
+    gExpandedBox.layer.cornerRadius = 10;
+    gExpandedBox.layer.masksToBounds = YES;
+    gExpandedBox.hidden = YES;
+    [gPanel addSubview:gExpandedBox];
 
-    gStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 5, 218, 54)];
+    gStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 5, 200, 50)];
     gStatusLabel.numberOfLines = 3;
     gStatusLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
     gStatusLabel.textColor = [UIColor whiteColor];
-    [box addSubview:gStatusLabel];
+    [gExpandedBox addSubview:gStatusLabel];
 
     gToggleBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gToggleBtn.frame = CGRectMake(10, 60, 218, 29);
-    gToggleBtn.layer.cornerRadius = 7;
+    gToggleBtn.frame = CGRectMake(10, 58, 200, 26);
+    gToggleBtn.layer.cornerRadius = 6;
     gToggleBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
     [gToggleBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    if (!gHUDTarget) gHUDTarget = [SnatchHUD new];
     [gToggleBtn addTarget:gHUDTarget action:@selector(toggle:)
          forControlEvents:UIControlEventTouchUpInside];
-    [box addSubview:gToggleBtn];
+    [gExpandedBox addSubview:gToggleBtn];
 
     gShunluBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gShunluBtn.frame = CGRectMake(10, 92, 218, 29);
-    gShunluBtn.layer.cornerRadius = 7;
+    gShunluBtn.frame = CGRectMake(10, 88, 200, 26);
+    gShunluBtn.layer.cornerRadius = 6;
     gShunluBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
     [gShunluBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [gShunluBtn addTarget:gHUDTarget action:@selector(toggleShunlu:)
          forControlEvents:UIControlEventTouchUpInside];
-    [box addSubview:gShunluBtn];
+    [gExpandedBox addSubview:gShunluBtn];
+
+    UIButton *collapse = [UIButton buttonWithType:UIButtonTypeSystem];
+    collapse.frame = CGRectMake(184, 0, 36, 22);
+    collapse.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+    [collapse setTitle:@"收" forState:UIControlStateNormal];
+    [collapse setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.75] forState:UIControlStateNormal];
+    [collapse addTarget:gHUDTarget action:@selector(collapse:)
+       forControlEvents:UIControlEventTouchUpInside];
+    [gExpandedBox addSubview:collapse];
+
+    gPillBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gPillBtn.frame = CGRectMake(0, 0, 46, 46);
+    gPillBtn.layer.cornerRadius = 10;
+    gPillBtn.layer.masksToBounds = YES;
+    gPillBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+    [gPillBtn setTitle:@"抢" forState:UIControlStateNormal];
+    [gPillBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [gPillBtn addTarget:gHUDTarget action:@selector(expand:)
+       forControlEvents:UIControlEventTouchUpInside];
+    [gPanel addSubview:gPillBtn];
 
     UIPanGestureRecognizer *pan =
         [[UIPanGestureRecognizer alloc] initWithTarget:gHUDTarget action:@selector(pan:)];
-    [box addGestureRecognizer:pan];
+    pan.cancelsTouchesInView = NO;
+    pan.maximumNumberOfTouches = 1;
+    [gPanel addGestureRecognizer:pan];
+}
 
-    gHUD = w;
-    w.hidden = NO;
+static UIWindow *HostWindow(void) {
+    NSMutableArray<UIWindow *> *all = [NSMutableArray array];
+    for (UIWindow *w in UIApplication.sharedApplication.windows) [all addObject:w];
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            BOOL dup = NO;
+            for (UIWindow *x in all) { if (x == w) { dup = YES; break; } }
+            if (!dup) [all addObject:w];
+        }
+    }
+    UIWindow *best = nil;
+    CGFloat bestArea = 0;
+    for (UIWindow *w in all) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        CGFloat a = w.bounds.size.width * w.bounds.size.height;
+        if (a > bestArea) { bestArea = a; best = w; }
+    }
+    return best;
+}
+
+static void EnsureHUD(void) {
+    if (!gHUDTarget) gHUDTarget = [SnatchHUD new];
+    if (!gPanel) BuildPanel();
+    UIWindow *host = HostWindow();
+    if (!host) return;
+    if (gPanel.superview != host) {
+        [gPanel removeFromSuperview];
+        [host addSubview:gPanel];
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        CGFloat px = [d objectForKey:@"snatch.px"] ? [d doubleForKey:@"snatch.px"]
+                                                   : host.bounds.size.width - 30;
+        CGFloat py = [d objectForKey:@"snatch.py"] ? [d doubleForKey:@"snatch.py"] : 140;
+        CGFloat hw = gPanel.bounds.size.width / 2.0;
+        CGFloat hh = gPanel.bounds.size.height / 2.0;
+        px = MAX(hw + 2, MIN(px, host.bounds.size.width - hw - 2));
+        py = MAX(hh + 40, MIN(py, host.bounds.size.height - hh - 8));
+        gPanel.center = CGPointMake(px, py);
+    }
+    [host bringSubviewToFront:gPanel];
     UpdateHUD();
 }
 
@@ -207,11 +318,16 @@ static void EnsureHUD(void) {
 
 static NSArray<UIWindow *> *AppWindows(void) {
     NSMutableArray<UIWindow *> *out = [NSMutableArray array];
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.tag == kHUDTag) continue;
-        if (w.hidden) continue;
-        if (w.alpha < 0.01) continue;
+    void (^add)(UIWindow *) = ^(UIWindow *w) {
+        if (w.hidden || w.alpha < 0.01) return;
+        for (UIWindow *x in out) { if (x == w) return; }
         [out addObject:w];
+    };
+    for (UIWindow *w in UIApplication.sharedApplication.windows) add(w);
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)s).windows) add(w);
+        }
     }
     return out;
 }
@@ -227,7 +343,7 @@ static NSArray<UIControl *> *CollectButtons(NSArray<UIWindow *> *roots) {
     NSMutableArray<UIControl *> *out = [NSMutableArray array];
     NSMutableSet<NSValue *> *seen = [NSMutableSet set];
     for (UIWindow *root in roots) {
-        Walk(root, ^(UIView *v) {
+        WalkSkip(root, gPanel, ^(UIView *v) {
             UIControl *hit = nil;
             if ([v isKindOfClass:[UIControl class]] && IsGrabText(TextOf(v))) {
                 hit = (UIControl *)v;
@@ -257,7 +373,7 @@ static NSArray<NSString *> *CardTexts(UIControl *btn) {
         n = n.superview;
         if (!n) break;
         NSMutableArray<NSString *> *texts = [NSMutableArray array];
-        Walk(n, ^(UIView *v) {
+        WalkSkip(n, gPanel, ^(UIView *v) {
             NSString *t = TextOf(v);
             if (t.length) [texts addObject:t];
         });
@@ -364,32 +480,26 @@ static BOOL CanGrab(NSTimeInterval now) {
     return YES;
 }
 
-static void Refresh(NSArray<UIWindow *> *roots) {
+static void MaybeRefresh(NSArray<UIWindow *> *roots) {
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (now - gLastRefresh < 2.5) return;
     __block UIRefreshControl *rc = nil;
-    __block UIScrollView *sv = nil;
     for (UIWindow *root in roots) {
-        Walk(root, ^(UIView *v) {
+        WalkSkip(root, gPanel, ^(UIView *v) {
             if (!rc && [v isKindOfClass:[UIRefreshControl class]]) rc = (UIRefreshControl *)v;
-            if (!sv && [v isKindOfClass:[UITableView class]]) sv = (UIScrollView *)v;
-            if (!sv && [v isKindOfClass:[UICollectionView class]]) sv = (UIScrollView *)v;
-            if (!sv && [v isKindOfClass:[UIScrollView class]]) sv = (UIScrollView *)v;
         });
     }
-    if (rc) {
-        [rc beginRefreshing];
-        [rc sendActionsForControlEvents:UIControlEventValueChanged];
-        return;
-    }
-    if (sv) {
-        [sv setContentOffset:CGPointMake(0, -80) animated:YES];
-    }
+    if (!rc) return;
+    gLastRefresh = now;
+    [rc beginRefreshing];
+    [rc sendActionsForControlEvents:UIControlEventValueChanged];
 }
 
 static BOOL ConfirmDialog(NSArray<UIWindow *> *roots) {
     NSArray<NSString *> *names = @[@"确认", @"确定", @"确认抢单", @"确定抢单", @"立即抢单"];
     __block UIControl *target = nil;
     for (UIWindow *root in roots) {
-        Walk(root, ^(UIView *v) {
+        WalkSkip(root, gPanel, ^(UIView *v) {
             if (target) return;
             if ([v isKindOfClass:[UIControl class]]) {
                 NSString *t = TextOf(v);
@@ -458,7 +568,7 @@ static void Tick(void) {
 
     if (!best) {
         UpdateHUD();
-        Refresh(roots);
+        if (btns.count > 0) MaybeRefresh(roots);
         return;
     }
 
@@ -466,7 +576,7 @@ static void Tick(void) {
     NSNumber *last = gRecent[best.raw];
     if (last && now - last.doubleValue < 90) {
         UpdateHUD();
-        Refresh(roots);
+        MaybeRefresh(roots);
         return;
     }
     if (!CanGrab(now)) {
@@ -519,7 +629,7 @@ static void EleSnatchInit(void) {
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v1.1");
+                        SnatchLog(@"已启动 v1.3");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
