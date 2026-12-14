@@ -1,7 +1,8 @@
-// EleSnatch v1.6 — 蜂鸟众包 TrollStore/TrollFools 注入版
+// EleSnatch v1.7 — 蜂鸟众包 TrollStore/TrollFools 注入版
 // 纯 ObjC，无 substrate 依赖，constructor 启动。
 // v1.3: 面板改为 App 窗口子视图（不再用独立 UIWindow），默认折叠成「抢」气泡；
 // v1.6: 空列表也点「刷新订单」；补 attributedTitle；HUD 加合格计数。
+// v1.7: 刷新只认「刷新订单/刷新列表」并取最靠下的可见控件；兜底先回顶再下拉；日志带控件类与 y。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -325,7 +326,7 @@ static void ShowBanner(void) {
     l.textColor = [UIColor whiteColor];
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
     l.textAlignment = NSTextAlignmentCenter;
-    l.text = @"EleSnatch v1.6 已加载 · 正在扫描";
+    l.text = @"EleSnatch v1.7 已加载 · 正在扫描";
     [host addSubview:l];
     [host bringSubviewToFront:l];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
@@ -541,25 +542,43 @@ static BOOL CanGrab(NSTimeInterval now) {
 }
 
 static BOOL PressRefreshControl(NSArray<UIWindow *> *roots) {
-    NSArray<NSString *> *names = @[@"刷新订单", @"刷新列表", @"刷新"];
-    __block UIView *textView = nil;
+    NSArray<NSString *> *names = @[@"刷新订单", @"刷新列表"];
+    __block UIView *best = nil;
+    __block CGFloat bestY = -1;
     for (UIWindow *root in roots) {
         WalkSkip(root, gPanel, ^(UIView *v) {
-            if (textView) return;
+            if (v.hidden || v.alpha < 0.01) return;
             NSString *t = TextOf(v);
-            if (t.length && [names containsObject:t]) textView = v;
+            if (!t.length || ![names containsObject:t]) return;
+            CGRect r = [v convertRect:v.bounds toView:root];
+            if (r.size.width <= 1 || r.size.height <= 1) return;
+            if (r.origin.y + r.size.height < 0 ||
+                r.origin.y > root.bounds.size.height) return;
+            CGFloat y = r.origin.y + r.size.height / 2.0;
+            if (y > bestY) {
+                bestY = y;
+                best = v;
+            }
         });
-        if (textView) break;
     }
-    if (!textView) return NO;
-    UIView *p = textView;
+    if (!best) return NO;
+    NSTimeInterval t = [NSDate date].timeIntervalSince1970;
+    BOOL verbose = (t - gLastRefreshLog > 15.0);
+    if (verbose) gLastRefreshLog = t;
+    UIView *p = best;
     for (int i = 0; i < 6 && p; i++, p = p.superview) {
         if ([p isKindOfClass:[UIControl class]]) {
             [(UIControl *)p sendActionsForControlEvents:UIControlEventTouchUpInside];
+            if (verbose) SnatchLog(@"点刷新 [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
             return YES;
         }
     }
-    return [textView accessibilityActivate];
+    if ([best accessibilityActivate]) {
+        if (verbose) SnatchLog(@"点刷新(ax) [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
+        return YES;
+    }
+    if (verbose) SnatchLog(@"刷新控件点不动 [%@ y=%.0f]", NSStringFromClass([best class]), bestY);
+    return NO;
 }
 
 static BOOL OnOrderHall(NSArray<UIWindow *> *roots) {
@@ -582,10 +601,6 @@ static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
     if (now - gLastRefresh < 3.0) return;
     if (PressRefreshControl(roots)) {
         gLastRefresh = now;
-        if (now - gLastRefreshLog > 15.0) {
-            gLastRefreshLog = now;
-            SnatchLog(@"点刷新订单");
-        }
         return;
     }
     __block UIRefreshControl *rc = nil;
@@ -605,12 +620,25 @@ static void MaybeRefresh(NSArray<UIWindow *> *roots, BOOL listPage) {
     }
     if (sv) {
         gLastRefresh = now;
-        CGPoint orig = sv.contentOffset;
-        [sv setContentOffset:CGPointMake(orig.x, orig.y - 70) animated:YES];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [sv setContentOffset:orig animated:YES];
-        });
+        if (sv.contentOffset.y > 1.0) {
+            [sv setContentOffset:CGPointMake(sv.contentOffset.x, 0) animated:YES];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                CGPoint top = sv.contentOffset;
+                [sv setContentOffset:CGPointMake(top.x, top.y - 80) animated:YES];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [sv setContentOffset:top animated:YES];
+                });
+            });
+        } else {
+            CGPoint orig = sv.contentOffset;
+            [sv setContentOffset:CGPointMake(orig.x, orig.y - 80) animated:YES];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [sv setContentOffset:orig animated:YES];
+            });
+        }
     }
 }
 
@@ -780,7 +808,7 @@ static void EleSnatchInit(void) {
                                dispatch_get_main_queue(), ^{
                     @try {
                         EnsureHUD();
-                        SnatchLog(@"已启动 v1.6");
+                        SnatchLog(@"已启动 v1.7");
                         ScheduleNext();
                     } @catch (NSException *e) {
                         SnatchLog(@"启动异常: %@", e);
